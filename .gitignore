@@ -1,0 +1,83 @@
+# =====================
+# 敏感文件（最重要）
+# =====================
+.env
+.env.local
+.env.production
+*.pem
+*.key
+*.crt
+*.p12
+id_rsa
+
+# =====================
+# Python
+# =====================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# MyPy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# =====================
+# 日志和运行时数据
+# =====================
+*.log
+logs/
+
+# 运行时生成的数据
+workspace/delivery-queue/failed/
+workspace/memory/daily/
+
+# =====================
+# IDE 和编辑器
+# =====================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# =====================
+# 其他
+# =====================
+*.bak
+*.tmp
+*.temp
