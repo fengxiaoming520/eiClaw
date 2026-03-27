@@ -208,6 +208,9 @@ class AgentRunner:
         
         # Inject tool registry
         self.gateway.set_tool_registry(self.tool_registry)
+        
+        # Inject ResilienceRunner for three-layer fault tolerance
+        self.gateway.set_resilience_runner(self.resilience_runner)
 
     def build_system_prompt(self, memory_context: str = "") -> str:
         """Build system prompt with current context."""
@@ -380,22 +383,38 @@ class AgentRunner:
         return await self.gateway.start()
 
     def start_gateway(self) -> bool:
-        """Start the Gateway WebSocket server."""
+        """Start the Gateway WebSocket server with proper loop management."""
         import asyncio
         import threading
         
+        # 防止重复启动
+        if (hasattr(self, '_gateway_thread') and 
+            self._gateway_thread is not None and 
+            self._gateway_thread.is_alive()):
+            return True
+        
         def start_server():
+            # 创建独立事件循环
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            self._gateway_loop = loop
+            
             try:
                 loop.run_until_complete(self.gateway.start())
+                loop.run_forever()  # 保持循环运行
             except Exception as e:
                 print(f"Error starting gateway server: {e}")
-            loop.run_forever()
+            finally:
+                loop.close()
+                self._gateway_loop = None
         
-        thread = threading.Thread(target=start_server, daemon=True)
-        thread.start()
-        time.sleep(1)
+        self._gateway_thread = threading.Thread(
+            target=start_server,
+            daemon=True,
+            name="gateway-event-loop"
+        )
+        self._gateway_thread.start()
+        time.sleep(0.5)
         return True
 
     async def stop_gateway_async(self) -> None:
