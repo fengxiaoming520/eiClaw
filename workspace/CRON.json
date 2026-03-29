@@ -1,14 +1,14 @@
 {
   "jobs": [
     {
-      "id": "test-cron",
-      "name": "测试定时任务",
+      "id": "daily_distill",
+      "name": "每日记忆提炼",
       "enabled": true,
       "schedule": {
-        "every_seconds": 60
+        "every_seconds": 86400
       },
       "payload": {
-        "message": "你好，这是一个测试定时任务。请回复 HEARTBEAT_OK 表示收到。"
+        "handler": "memory_distill"
       }
     }
   ]

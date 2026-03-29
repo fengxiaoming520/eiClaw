@@ -55,19 +55,22 @@ core_files:
 ### 2.2 记忆文件（按需加载）
 ```yaml
 memory_files:
-  index: MEMORY.md               # 记忆索引
+  index: memory/MEMORY.md         # 记忆索引
   strategy: selective            # 加载策略: full / selective / lazy
   
   selective_config:
-    auto_load_patterns:           # 自动加载匹配
-      - "@identity.md"
-      - "@skills.md"
-      - "YYYY-MM-DD.md"          # 今日日志
+    auto_load_patterns:           # 自动加载匹配（每会话必读）
+      - "@identity.md"            # 用户身份
+      - "@tech-context.md"       # 技术上下文
+      
+    context_load_patterns:        # 上下文相关加载
+      - "@preferences.md"        # 交互偏好
       
     dynamic_load_triggers:        # 动态加载触发词
-      "项目X": "@project-x.md"
-      "数据库": "@database-schema.md"
-      "API": "@api-reference.md"
+      "技术栈": "@tech-context.md"
+      "项目": "@tech-context.md"
+      "偏好": "@preferences.md"
+      "称呼": "@identity.md"
 ```
 
 ### 2.3 工具配置（条件加载）
@@ -338,7 +341,7 @@ hot_reload:
   watch_files:
     - SOUL.md
     - AGENTS.md
-    - MEMORY.md
+    - memory/MEMORY.md
     
   debounce_ms: 500              # 防抖延迟
   graceful_reload: true         # 优雅重载，保持会话状态
@@ -439,7 +442,7 @@ telemetry: { enable: true, anonymize: true }
 ## Hot Reload
 hot_reload:
   enable: true
-  watch: [SOUL.md, AGENTS.md, MEMORY.md]
+  watch: [SOUL.md, AGENTS.md, memory/MEMORY.md]
 ```
 
 ---
@@ -480,7 +483,7 @@ hot_reload:
 4. AGENTS.md           → 加载规则
    └── 注册工具集
    
-5. MEMORY.md           → 加载记忆
+5. memory/MEMORY.md     → 加载记忆
    └── 建立上下文
    
 6. 就绪信号            → 开始处理用户输入

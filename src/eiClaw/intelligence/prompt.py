@@ -1,7 +1,57 @@
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 from eiClaw.config import get_config
+
+
+# 核心原子记忆文件列表 - 启动时必须加载
+CORE_MEMORY_FILES = [
+    "@identity.md",      # 用户身份
+    "@tech-context.md",  # 技术上下文
+    "@preferences.md",   # 交互偏好
+]
+
+
+def _load_core_memory(workspace_dir: Path) -> str:
+    """加载核心记忆到 system prompt。
+    
+    启动时加载三个核心原子文件：
+    - @identity.md: 用户身份
+    - @tech-context.md: 技术上下文
+    - @preferences.md: 交互偏好
+    
+    Args:
+        workspace_dir: 工作区目录
+        
+    Returns:
+        格式化的记忆文本
+    """
+    memory_dir = workspace_dir / "memory"
+    parts = []
+    
+    for name in CORE_MEMORY_FILES:
+        path = memory_dir / name
+        if path.is_file():
+            try:
+                content = path.read_text(encoding="utf-8")
+                # 过滤标题和元数据行，保留正文
+                lines = []
+                for line in content.split("\n"):
+                    line = line.strip()
+                    # 跳过标题行（#开头）和元数据行（>开头）
+                    if line and not line.startswith("#") and not line.startswith(">"):
+                        lines.append(line)
+                if lines:
+                    # 转换为可读标题（如 "@identity.md" -> "Identity"）
+                    title = name.replace(".md", "").replace("@", "").replace("-", " ").title()
+                    parts.append(f"### {title}\n\n" + "\n".join(lines))
+            except Exception:
+                pass
+    
+    if parts:
+        return "\n\n".join(parts)
+    return ""
 
 
 def build_system_prompt(
@@ -11,6 +61,7 @@ def build_system_prompt(
     memory_context: str = "",
     agent_id: str = "main",
     channel: str = "terminal",
+    workspace_dir: Path | None = None,
 ) -> str:
     """Build system prompt with 8 layers.
     
@@ -26,6 +77,7 @@ def build_system_prompt(
         memory_context: 召回的记忆上下文（从 Memory 搜索得到）
         agent_id: agent 标识符
         channel: 通信渠道（terminal/telegram/discord/slack）
+        workspace_dir: 工作区目录（用于加载核心记忆）
         
     Returns:
         组装好的完整 system prompt 字符串
@@ -63,17 +115,39 @@ def build_system_prompt(
         sections.append(skills_block)
 
     # ========== 第 5 层：Memory（记忆） ==========
-    # 包含长期记忆和召回的记忆
-    # - Evergreen Memory: 永久记住的重要信息
-    # - Recalled Memories: 搜索召回的相关记忆
+    # 包含三层记忆：
+    # 1. Core Memory: 核心原子记忆（@identity, @tech-context, @preferences）
+    # 2. Index: 记忆索引摘要（MEMORY.md）
+    # 3. Recalled: 动态召回的记忆（memory_search 结果）
     if mode == "full":
-        mem_md = bootstrap.get("MEMORY.md", "").strip()
         parts: list[str] = []
         
-        if mem_md:
-            parts.append(f"### Evergreen Memory\n\n{mem_md}")
+        # 1. 核心记忆 - 启动时必须加载
+        if workspace_dir:
+            core_memory = _load_core_memory(workspace_dir)
+            if core_memory:
+                parts.append(f"### Core Memory\n\n{core_memory}")
+        
+        # 2. 记忆索引摘要
+        # 注意：MEMORY.md 现在通过 MemoryStore 加载
+        from eiClaw.memory.store import get_memory_store
+        store = get_memory_store()
+        index = store.load_evergreen()
+        if index:
+            # 过滤元数据，限制行数
+            index_lines = []
+            line_count = 0
+            for line in index.split("\n"):
+                line = line.strip()
+                if line and not line.startswith("#") and not line.startswith(">") and line_count < 15:
+                    index_lines.append(line)
+                    line_count += 1
+            if index_lines:
+                parts.append(f"### Memory Index\n\n" + "\n".join(index_lines))
+        
+        # 3. 动态召回
         if memory_context:
-            parts.append(f"### Recalled Memories (auto-searched)\n\n{memory_context}")
+            parts.append(f"### Recalled Memories\n\n{memory_context}")
             
         if parts:
             sections.append("## Memory\n\n" + "\n\n".join(parts))

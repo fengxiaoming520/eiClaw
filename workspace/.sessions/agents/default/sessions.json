@@ -1,13 +1,15 @@
 {
-  "82e2b047b8cd": {
+  "f8c36cfada18": {
     "label": "initial",
-    "created_at": "2026-03-22T06:05:06.523912+00:00",
-<<<<<<< HEAD
-    "last_active": "2026-03-26T15:26:19.161359+00:00",
-    "message_count": 203
-=======
-    "last_active": "2026-03-27T08:40:29.735534+00:00",
-    "message_count": 213
->>>>>>> 9b2f16080dddf7c1bc8a1007a429c529f7658824
+    "created_at": "2026-03-29T08:39:12.595559+00:00",
+    "last_active": "2026-03-29T14:42:57.335378+00:00",
+    "message_count": 22,
+    "summary": "",
+    "tags": [],
+    "user_id": "default",
+    "channel": "cli",
+    "status": "active",
+    "first_message": "/c",
+    "last_message": "搜索一下现在伊朗局势怎么样？"
   }
 }

@@ -77,7 +77,9 @@
 
 **SOUL.md**: ./SOUL.md  
 **AGENTS.md**: ./AGENTS.md  
-**MEMORY.md**: ./MEMORY.md  
+**USER.md**: ./USER.md  
+**memory/MEMORY.md**: ./memory/MEMORY.md  
+**memory/**: ./memory/  
 **SKILLS/**: ./skills/
 
 ---

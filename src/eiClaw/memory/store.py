@@ -9,19 +9,24 @@ from eiClaw.config import get_config
 
 
 class MemoryStore:
-    """Two-layer memory: MEMORY.md (long-term) + daily JSONL logs.
+    """Memory System: Atomic (@*.md) + Daily (daily/*.jsonl).
     
-    记忆存储采用两层结构：
+    数据流：
+    Session (当日对话) → Daily (每日记忆) → @*.md (长期知识)
     
-    第一层：Evergreen Memory（长期记忆）
-    - 来源：workspace/MEMORY.md
-    - 特点：永久保存的重要信息
-    - 分割方式：按段落分割成独立的 chunks
+    第一层：Atomic Memory（原子记忆）
+    - 来源：workspace/memory/@*.md
+    - 特点：按领域分类的长期记忆
+    - 文件：@identity.md, @tech-context.md, @preferences.md 等
+    - 管理：手动编辑 + 增量提炼
     
     第二层：Daily Memory（每日记忆）
     - 来源：workspace/memory/daily/YYYY-MM-DD.jsonl
-    - 特点：按天存储的对话/事件记录
-    - 格式：JSONL，每行包含 timestamp, category, content
+    - 特点：当日所有对话自动记录 + 用户手动记忆
+    - 条目类型：
+      - conversation: 对话记录（自动）
+      - memory: 手动记忆（用户触发）
+      - summary: 每日总结（定时任务）
     
     搜索采用混合策略，结合 TF-IDF 和向量搜索的优点。
     """
@@ -37,30 +42,41 @@ class MemoryStore:
             workspace_dir = config.workspace_dir
 
         self.workspace_dir = workspace_dir
-        # 每日记忆的存储目录
-        self.memory_dir = workspace_dir / "memory" / "daily"
+        # 记忆存储根目录
+        self.memory_dir = workspace_dir / "memory"
         self.memory_dir.mkdir(parents=True, exist_ok=True)
+        # 每日记忆的存储目录
+        self.daily_dir = self.memory_dir / "daily"
+        self.daily_dir.mkdir(parents=True, exist_ok=True)
     
-    def write_memory(self, content: str, category: str = "general") -> str:
+    def write_memory(self, content: str, category: str = "conversation", 
+                     session_id: str = None, entry_type: str = "conversation") -> str:
         """写入一条记忆到每日 JSONL 文件。
         
-        记忆按天存储在对应的 JSONL 文件中。
+        记忆按天存储在对应的 JSONL 文件中，支持多种来源：
+        - conversation: 对话记录（自动写入）
+        - memory: 手动记忆（用户触发）
+        - summary: 每日总结（定时任务）
         
         Args:
             content: 记忆内容
             category: 分类标签（如 "conversation", "fact", "preference"）
+            session_id: 来源 session ID（可选）
+            entry_type: 条目类型（conversation/memory/summary）
             
         Returns:
             操作结果字符串
         """
         # 获取当前日期作为文件名
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        path = self.memory_dir / f"{today}.jsonl"
+        path = self.daily_dir / f"{today}.jsonl"
         
         # 构建记忆条目
         entry = {
             "ts": datetime.now(timezone.utc).isoformat(),
+            "type": entry_type,
             "category": category,
+            "session_id": session_id,
             "content": content,
         }
         
@@ -68,19 +84,20 @@ class MemoryStore:
             # 追加写入 JSONL 文件
             with open(path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            return f"Memory saved to {today}.jsonl ({category})"
+            return f"Memory saved to {today}.jsonl ({entry_type}:{category})"
         except Exception as exc:
             return f"Error writing memory: {exc}"
     
     def load_evergreen(self) -> str:
-        """加载长期记忆。
+        """加载长期记忆索引。
         
-        从 MEMORY.md 文件读取永久保存的信息。
+        从 memory/MEMORY.md 文件读取索引内容。
+        实际记忆内容由 _load_all_chunks() 加载原子文件。
         
         Returns:
             MEMORY.md 的完整内容，如果不存在返回空字符串
         """
-        path = self.workspace_dir / "MEMORY.md"
+        path = self.memory_dir / "MEMORY.md"
         if not path.is_file():
             return ""
         try:
@@ -91,30 +108,35 @@ class MemoryStore:
     def _load_all_chunks(self) -> list[dict[str, str]]:
         """加载并分割所有记忆为 chunks（文本块）。
         
-        将两层记忆来源分割成统一格式的文本块列表：
-        - Evergreen: 按段落分割
-        - Daily: 每个 JSONL 条目作为一个 chunk
+        两层记忆结构：
+        1. Atomic Memory (@*.md): 按文件加载，过滤标题和元数据
+        2. Daily Memory (daily/*.jsonl): 每个条目作为一个 chunk
+        注意：MEMORY.md 仅作为索引，不作为内容来源
         
         Returns:
             chunks 列表，每个元素包含:
-            - path: 来源标识（如 "MEMORY.md" 或 "2024-01-15.jsonl [conversation]"）
+            - path: 来源标识（如 "@identity.md" 或 "2024-01-15.jsonl [conversation]"）
             - text: 文本内容
         """
         chunks: list[dict[str, str]] = []
 
-        # ===== 第一层：Evergreen Memory =====
-        # 按段落分割（空行分隔）
-        evergreen = self.load_evergreen()
-        if evergreen:
-            for para in evergreen.split("\n\n"):
-                para = para.strip()
-                if para:
-                    chunks.append({"path": "MEMORY.md", "text": para})
+        # ===== 第一层：Atomic Memory (@*.md) =====
+        # 加载所有 @*.md 原子记忆文件
+        for md_file in sorted(self.memory_dir.glob("@*.md")):
+            try:
+                content = md_file.read_text(encoding="utf-8")
+                for para in content.split("\n\n"):
+                    para = para.strip()
+                    # 跳过标题行和元数据行（以 # 或 > 开头）
+                    if para and not para.startswith("#") and not para.startswith(">"):
+                        chunks.append({"path": md_file.name, "text": para})
+            except Exception:
+                continue
 
-        # ===== 第二层：Daily Memory =====
+        # ===== 第二层：Daily Memory (daily/*.jsonl) =====
         # 遍历所有每日 JSONL 文件
-        if self.memory_dir.is_dir():
-            for jf in sorted(self.memory_dir.glob("*.jsonl")):
+        if self.daily_dir.is_dir():
+            for jf in sorted(self.daily_dir.glob("*.jsonl")):
                 try:
                     for line in jf.read_text(encoding="utf-8").splitlines():
                         line = line.strip()
@@ -417,14 +439,17 @@ class MemoryStore:
         
         Returns:
             包含以下字段的字典：
-            - evergreen_chars: 长期记忆字符数
+            - evergreen_chars: 索引文件字符数
+            - atomic_files: 原子记忆文件数
+            - atomic_memory_files: 原子记忆文件名列表
             - daily_files: 每日记忆文件数
             - daily_entries: 每日记忆条目总数
         """
         evergreen = self.load_evergreen()
-        daily_files = list(self.memory_dir.glob("*.jsonl")) if self.memory_dir.is_dir() else []
+        daily_files = list(self.daily_dir.glob("*.jsonl")) if self.daily_dir.is_dir() else []
+        atomic_files = list(self.memory_dir.glob("@*.md"))
         
-        # 统计所有文件的总条目数
+        # 统计所有每日文件的总条目数
         total_entries = 0
         for f in daily_files:
             try:
@@ -437,9 +462,147 @@ class MemoryStore:
                 
         return {
             "evergreen_chars": len(evergreen),
+            "atomic_files": len(atomic_files),
+            "atomic_memory_files": [f.name for f in atomic_files],
             "daily_files": len(daily_files),
             "daily_entries": total_entries
         }
+    
+    def load_daily(self, date: str = None) -> list[dict[str, Any]]:
+        """加载指定日期的 daily 内容。
+        
+        Args:
+            date: 日期字符串，格式 YYYY-MM-DD。如果为 None，使用昨天日期。
+            
+        Returns:
+            该日期的所有 daily 条目列表
+        """
+        if date is None:
+            from datetime import timedelta
+            date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+        
+        path = self.daily_dir / f"{date}.jsonl"
+        if not path.exists():
+            return []
+        
+        entries = []
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                entries.append(json.loads(line))
+        except Exception:
+            pass
+            
+        return entries
+    
+    def distill_to_atomic(self, date: str = None, distill_prompt: str = None) -> dict[str, Any]:
+        """从 daily 提炼到 @*.md 原子记忆文件。
+        
+        Args:
+            date: 日期字符串，格式 YYYY-MM-DD。如果为 None，使用昨天日期。
+            distill_prompt: 可选的自定义提炼 prompt。如果为 None，使用默认 prompt。
+            
+        Returns:
+            包含提炼结果的字典：
+            - date: 日期
+            - total_entries: 处理的条目数
+            - distilled: 各分类提炼的内容
+            - files_updated: 更新的文件列表
+        """
+        from datetime import timedelta
+        if date is None:
+            date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+        
+        # 加载 daily 内容
+        entries = self.load_daily(date)
+        if not entries:
+            return {"date": date, "total_entries": 0, "distilled": {}, "files_updated": []}
+        
+        # 构建提炼 prompt
+        if distill_prompt is None:
+            # 收集对话内容
+            content_parts = []
+            for entry in entries:
+                ts = entry.get("ts", "")
+                entry_type = entry.get("type", "unknown")
+                content = entry.get("content", "")
+                content_parts.append(f"[{ts}] ({entry_type}): {content}")
+            
+            combined_content = "\n\n".join(content_parts)
+            
+            distill_prompt = f"""你是一个知识整理助手。请从以下每日记忆中提炼关键信息：
+
+## 日期：{date}
+
+## 原始内容
+{combined_content}
+
+## 提炼规则
+请识别以下分类的信息：
+1. identity: 用户身份、角色、工作相关信息
+2. preference: 用户偏好、习惯、风格偏好
+3. tech: 技术细节、代码、项目相关信息
+4. memory: 其他值得记住的信息
+
+## 输出格式
+请严格按以下格式输出，每个分类下提炼 1-3 条最重要的信息（如果该分类没有相关信息，可以省略该分类）：
+
+[identity]
+- 信息1
+- 信息2
+
+[preference]
+- 信息1
+
+[tech]
+- 信息1
+
+[memory]
+- 信息1
+
+注意：
+- 只提炼真正有价值的信息
+- 避免模糊的通用陈述
+- 每条信息尽量简洁明了"""
+        
+        return {
+            "date": date,
+            "total_entries": len(entries),
+            "prompt": distill_prompt,
+            "distilled": {},  # 需要 LLM 调用后填充
+            "files_updated": []
+        }
+    
+    def append_to_atomic(self, category: str, content: str) -> str:
+        """追加内容到 @*.md 原子记忆文件。
+        
+        Args:
+            category: 分类名（identity, preference, tech, memory）
+            content: 要追加的内容
+            
+        Returns:
+            操作结果
+        """
+        # 映射到具体文件
+        file_map = {
+            "identity": "@identity.md",
+            "preference": "@preferences.md",
+            "tech": "@tech-context.md",
+            "memory": "@memory.md",
+        }
+        
+        filename = file_map.get(category, "@memory.md")
+        path = self.memory_dir / filename
+        
+        try:
+            # 追加内容
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"\n\n- {content}")
+            return f"Appended to {filename}"
+        except Exception as exc:
+            return f"Error appending: {exc}"
 
 
 # ==================== 全局单例 ====================

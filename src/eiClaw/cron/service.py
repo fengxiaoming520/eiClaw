@@ -1,7 +1,7 @@
 import json
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -152,45 +152,15 @@ class CronService:
             now: 当前时间戳
 
         执行步骤:
-        1. 提取任务消息内容
+        1. 提取任务类型（message 或 handler）
         2. 定义任务执行函数
         3. 加入命令队列
         4. 设置完成回调
         """
         payload = job["payload"]
+        handler = payload.get("handler", "")
         message = payload.get("message", "")
         job_name = job["name"]
-
-        # 如果没有消息内容，直接更新下次运行时间并返回
-        if not message:
-            job["next_run_at"] = now + job["every_seconds"]
-            return
-
-        # 定义实际执行任务的函数(闭包)
-        def _do_cron() -> str:
-            """实际执行定时任务的函数"""
-            config = get_config()
-            client = get_client()
-            
-            # 构建系统提示词
-            sys_prompt = (
-                "You are performing a scheduled background task. Be concise. "
-                f"Current time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-            )
-            try:
-                # 调用 LLM 执行任务
-                response = client.chat.completions.create(
-                    model=config.model_id,
-                    max_tokens=2048,
-                    messages=[{"role": "user", "content": sys_prompt}, {"role": "user", "content": message}],
-                )
-                # 提取文本内容
-                return response.choices[0].message.content.strip()
-            except Exception as exc:
-                return f"[error: {exc}]"
-
-        # 加入命令队列
-        future = self.command_queue.enqueue(LANE_CRON, _do_cron)
 
         # 定义完成回调
         def _on_done(f: concurrent.futures.Future, j: dict = job, n: str = job_name) -> None:
@@ -215,11 +185,154 @@ class CronService:
                 if j["consecutive_errors"] >= 5:
                     j["enabled"] = False
 
-        # 绑定回调到 Future
+        # Handler 类型任务 - 直接调用注册的处理函数
+        if handler:
+            def _do_handler_cron() -> str:
+                """执行 handler 类型任务"""
+                return self._execute_handler(handler, payload)
+            
+            future = self.command_queue.enqueue(LANE_CRON, _do_handler_cron)
+            future.add_done_callback(_on_done)
+            job["next_run_at"] = now + job["every_seconds"]
+            return
+
+        # Message 类型任务 - 调用 LLM 执行
+        if not message:
+            job["next_run_at"] = now + job["every_seconds"]
+            return
+
+        def _do_cron() -> str:
+            """实际执行定时任务的函数"""
+            config = get_config()
+            client = get_client()
+            
+            # 构建系统提示词
+            sys_prompt = (
+                "You are performing a scheduled background task. Be concise. "
+                f"Current time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            try:
+                # 调用 LLM 执行任务
+                response = client.chat.completions.create(
+                    model=config.model_id,
+                    max_tokens=2048,
+                    messages=[{"role": "user", "content": sys_prompt}, {"role": "user", "content": message}],
+                )
+                # 提取文本内容
+                return response.choices[0].message.content.strip()
+            except Exception as exc:
+                return f"[error: {exc}]"
+
+        # 加入命令队列
+        future = self.command_queue.enqueue(LANE_CRON, _do_cron)
         future.add_done_callback(_on_done)
         
         # 立即设置下次运行时间(避免重复执行)
         job["next_run_at"] = now + job["every_seconds"]
+    
+    def _execute_handler(self, handler: str, payload: dict[str, Any]) -> str:
+        """执行 handler 类型任务
+        
+        目前支持：
+        - memory_distill: 每日记忆提炼
+        """
+        if handler == "memory_distill":
+            return self._do_memory_distill(payload)
+        return f"[unknown handler: {handler}]"
+    
+    def _do_memory_distill(self, payload: dict[str, Any]) -> str:
+        """执行每日记忆提炼任务"""
+        from datetime import timedelta
+        from eiClaw.memory.store import get_memory_store
+        
+        # 获取昨天日期
+        date = payload.get("date")
+        if date is None:
+            date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+        
+        try:
+            store = get_memory_store()
+            entries = store.load_daily(date)
+            
+            if not entries:
+                return f"No daily entries found for {date}"
+            
+            # 构建提炼 prompt
+            content_parts = []
+            for entry in entries:
+                ts = entry.get("ts", "")
+                entry_type = entry.get("type", "unknown")
+                content = entry.get("content", "")
+                content_parts.append(f"[{ts}] ({entry_type}): {content}")
+            
+            combined_content = "\n\n".join(content_parts)
+            
+            from eiClaw.config import get_config
+            client = get_client()
+            
+            prompt = f"""你是一个知识整理助手。请从以下每日记忆中提炼关键信息：
+
+## 日期：{date}
+
+## 原始内容
+{combined_content}
+
+## 提炼规则
+请识别以下分类的信息：
+1. identity: 用户身份、角色、工作相关信息
+2. preference: 用户偏好、习惯、风格偏好
+3. tech: 技术细节、代码、项目相关信息
+4. memory: 其他值得记住的信息
+
+## 输出格式
+请严格按以下格式输出，每个分类下提炼 1-3 条最重要的信息：
+
+[identity]
+- 信息1
+
+[preference]
+- 信息1
+
+[tech]
+- 信息1
+
+[memory]
+- 信息1"""
+
+            # 调用 LLM
+            response = client.chat.completions.create(
+                model=get_config().model_id,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
+            )
+            distilled = response.choices[0].message.content
+            
+            # 解析并追加到 @*.md
+            files_updated = []
+            current_category = None
+            
+            for line in distilled.split("\n"):
+                line = line.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    current_category = line[1:-1].lower()
+                elif line.startswith("- ") and current_category:
+                    content = line[2:].strip()
+                    if content:
+                        result = store.append_to_atomic(current_category, content)
+                        if "Appended" in result:
+                            files_updated.append(current_category)
+            
+            # 保存 summary
+            store.write_memory(
+                content=f"Daily summary:\n{distilled}",
+                category="summary",
+                entry_type="summary",
+            )
+            
+            return f"Distilled to {len(set(files_updated))} files: {set(files_updated)}"
+            
+        except Exception as exc:
+            return f"Distill failed: {exc}"
 
     def drain_output(self) -> list[str]:
         """获取所有排队的输出

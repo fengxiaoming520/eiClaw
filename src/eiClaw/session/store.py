@@ -9,7 +9,18 @@ from eiClaw.config import get_config
 
 
 class SessionStore:
-    """Manage agent session persistence with JSONL storage."""
+    """Manage agent session persistence with JSONL storage.
+    
+    支持增强的会话元数据：
+    - label: 会话标签
+    - summary: 会话摘要
+    - tags: 标签列表
+    - user_id: 用户标识
+    - channel: 渠道（cli/telegram/feishu）
+    - status: 状态（active/archived）
+    - first_message: 第一条消息
+    - last_message: 最后一条消息
+    """
 
     def __init__(self, agent_id: str = "default", workspace_dir: Optional[Path] = None):
         if workspace_dir is None:
@@ -24,9 +35,16 @@ class SessionStore:
         self.current_session_id: str | None = None
 
     def _load_index(self) -> dict[str, dict]:
+        """加载索引，自动补全缺失的字段。"""
         if self.index_path.exists():
             try:
-                return json.loads(self.index_path.read_text(encoding="utf-8"))
+                index = json.loads(self.index_path.read_text(encoding="utf-8"))
+                # 补全缺失的字段（向后兼容）
+                for sid, meta in index.items():
+                    for key, default in self._default_meta().items():
+                        if key not in meta:
+                            meta[key] = default
+                return index
             except (json.JSONDecodeError, OSError):
                 return {}
         return {}
@@ -36,20 +54,50 @@ class SessionStore:
             json.dumps(self._index, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+    
+    @staticmethod
+    def _default_meta() -> dict:
+        """返回默认元数据字段。"""
+        return {
+            "label": "",
+            "created_at": "",
+            "last_active": "",
+            "message_count": 0,
+            "summary": "",
+            "tags": [],
+            "user_id": "default",
+            "channel": "cli",
+            "status": "active",
+            "first_message": "",
+            "last_message": "",
+        }
 
     def _session_path(self, session_id: str) -> Path:
         return self.base_dir / f"{session_id}.jsonl"
 
-    def create_session(self, label: str = "") -> str:
-        """Create a new session."""
+    def create_session(self, label: str = "", **kwargs) -> str:
+        """Create a new session with extended metadata.
+        
+        Args:
+            label: 会话标签
+            **kwargs: 可选字段 (tags, user_id, channel, summary)
+        """
         session_id = uuid.uuid4().hex[:12]
         now = datetime.now(timezone.utc).isoformat()
-        self._index[session_id] = {
+        
+        # 构建元数据
+        meta = self._default_meta()
+        meta.update({
             "label": label,
             "created_at": now,
             "last_active": now,
-            "message_count": 0,
-        }
+            "tags": kwargs.get("tags", []),
+            "user_id": kwargs.get("user_id", "default"),
+            "channel": kwargs.get("channel", "cli"),
+            "summary": kwargs.get("summary", ""),
+        })
+        
+        self._index[session_id] = meta
         self._save_index()
         self._session_path(session_id).touch()
         self.current_session_id = session_id
@@ -112,11 +160,24 @@ class SessionStore:
         path = self._session_path(session_id)
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        
         if session_id in self._index:
             self._index[session_id]["last_active"] = (
                 datetime.now(timezone.utc).isoformat()
             )
             self._index[session_id]["message_count"] += 1
+            
+            # 更新 first_message（仅在第一条用户消息时）
+            msg_type = record.get("type", "")
+            msg_content = str(record.get("content", ""))
+            
+            if (self._index[session_id]["message_count"] == 1 and msg_type == "user"):
+                self._index[session_id]["first_message"] = msg_content[:100]
+            
+            # 更新 last_message（仅用户消息）
+            if msg_type == "user":
+                self._index[session_id]["last_message"] = msg_content[:100]
+            
             self._save_index()
 
     def _rebuild_history(self, path: Path) -> list[dict]:
@@ -169,7 +230,90 @@ class SessionStore:
         items.sort(key=lambda x: x[1].get("last_active", ""), reverse=True)
         return items
     
+    def list_active_sessions(self) -> list[tuple[str, dict]]:
+        """List active sessions only."""
+        return [(sid, meta) for sid, meta in self._index.items() 
+                if meta.get("status") == "active"]
+    
+    def list_archived_sessions(self) -> list[tuple[str, dict]]:
+        """List archived sessions only."""
+        return [(sid, meta) for sid, meta in self._index.items() 
+                if meta.get("status") == "archived"]
+    
+    def search_sessions(self, query: str) -> list[tuple[str, dict]]:
+        """Search sessions by label, summary, or tags."""
+        query_lower = query.lower()
+        results = []
+        
+        for sid, meta in self._index.items():
+            # 搜索 label
+            if query_lower in meta.get("label", "").lower():
+                results.append((sid, meta))
+                continue
+            # 搜索 summary
+            if query_lower in meta.get("summary", "").lower():
+                results.append((sid, meta))
+                continue
+            # 搜索 tags
+            if any(query_lower in tag.lower() for tag in meta.get("tags", [])):
+                results.append((sid, meta))
+        
+        return results
+    
+    def update_summary(self, session_id: str, summary: str) -> bool:
+        """Update session summary."""
+        if session_id not in self._index:
+            return False
+        self._index[session_id]["summary"] = summary
+        self._save_index()
+        return True
+    
+    def update_tags(self, session_id: str, tags: list[str]) -> bool:
+        """Replace session tags."""
+        if session_id not in self._index:
+            return False
+        self._index[session_id]["tags"] = tags
+        self._save_index()
+        return True
+    
+    def add_tag(self, session_id: str, tag: str) -> bool:
+        """Add a single tag to session."""
+        if session_id not in self._index:
+            return False
+        tags = self._index[session_id]["tags"]
+        if tag not in tags:
+            tags.append(tag)
+            self._save_index()
+        return True
+    
+    def remove_tag(self, session_id: str, tag: str) -> bool:
+        """Remove a tag from session."""
+        if session_id not in self._index:
+            return False
+        tags = self._index[session_id]["tags"]
+        if tag in tags:
+            tags.remove(tag)
+            self._save_index()
+        return True
+    
+    def archive_session(self, session_id: str) -> bool:
+        """Archive a session."""
+        if session_id not in self._index:
+            return False
+        self._index[session_id]["status"] = "archived"
+        self._save_index()
+        return True
+    
+    def unarchive_session(self, session_id: str) -> bool:
+        """Unarchive a session."""
+        if session_id not in self._index:
+            return False
+        self._index[session_id]["status"] = "active"
+        self._save_index()
+        return True
+    
     def delete_session(self, session_id: str) -> bool:
+        """Delete a session and its data."""
         if session_id not in self._index:
             return False
         
@@ -184,3 +328,59 @@ class SessionStore:
             self.current_session_id = None
         
         return True
+    
+    def get_session_meta(self, session_id: str) -> dict | None:
+        """Get full metadata for a session."""
+        return self._index.get(session_id)
+    
+    def export_session(self, session_id: str, format: str = "md") -> str:
+        """Export session as Markdown or JSON."""
+        if session_id not in self._index:
+            return ""
+        
+        meta = self._index[session_id]
+        messages = self.load_session(session_id)
+        
+        if format == "json":
+            return json.dumps({
+                "meta": meta,
+                "messages": messages
+            }, indent=2, ensure_ascii=False)
+        
+        # Markdown 格式
+        lines = [
+            f"# Session: {meta.get('label', session_id)}",
+            "",
+            f"**Created**: {meta.get('created_at', 'N/A')}",
+            f"**Last Active**: {meta.get('last_active', 'N/A')}",
+            f"**Messages**: {meta.get('message_count', 0)}",
+        ]
+        
+        if meta.get("tags"):
+            lines.append(f"**Tags**: {', '.join(meta['tags'])}")
+        
+        if meta.get("summary"):
+            lines.append(f"**Summary**: {meta['summary']}")
+        
+        if meta.get("first_message"):
+            lines.append(f"**First Message**: {meta['first_message']}")
+        
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+        
+        # 添加消息
+        for msg in messages:
+            role = msg.get("role", "")
+            content = msg.get("content", "")
+            
+            if role == "user":
+                lines.append(f"**User**: {content}")
+            elif role == "assistant":
+                lines.append(f"**Assistant**: {content}")
+            elif role == "tool":
+                lines.append(f"**Tool**: {content[:100]}...")
+            
+            lines.append("")
+        
+        return "\n".join(lines)

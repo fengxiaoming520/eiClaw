@@ -219,6 +219,7 @@ class AgentRunner:
             bootstrap=self.bootstrap_data,
             skills_block=self.skills_block,
             memory_context=memory_context,
+            workspace_dir=self.workspace_dir,
         )
     
     
@@ -326,12 +327,13 @@ class AgentRunner:
             return result
     
     def _auto_memorize(self, user_input: str, assistant_result: str) -> None:
-        """自动保存对话到记忆。"""
+        """自动保存对话到 daily 记忆。"""
         try:
-            result_truncated = assistant_result[:500] if assistant_result else ""
             self.memory_store.write_memory(
-                content=f"User: {user_input}\nAssistant: {result_truncated}",
-                category="daily",
+                content=f"User: {user_input}\nAssistant: {assistant_result}",
+                category="conversation",
+                session_id=self.session_store.current_session_id,
+                entry_type="conversation",
             )
         except Exception:
             pass
@@ -505,10 +507,20 @@ class AgentRunner:
                 print("\n\033[33mSessions:\033[0m")
                 for sid, meta in sessions:
                     active = " <-- current" if sid == self.session_store.current_session_id else ""
+                    status_icon = "📁" if meta.get("status") == "archived" else "💬"
                     label = meta.get("label", "")
                     label_str = f" ({label})" if label else ""
                     count = meta.get("message_count", 0)
-                    print(f"  {sid}{label_str}  msgs={count}{active}")
+                    tags = meta.get("tags", [])
+                    summary = meta.get("summary", "")
+                    last_msg = meta.get("last_message", "")
+                    
+                    print(f"  {status_icon} {sid}{label_str}{active}")
+                    print(f"      msgs={count}, tags={tags if tags else 'none'}")
+                    if last_msg:
+                        print(f"      last: {last_msg[:50]}...")
+                    if summary:
+                        print(f"      summary: {summary[:40]}...")
             return True
 
         # /switch <id> - Switch session
@@ -613,9 +625,96 @@ class AgentRunner:
             store = get_memory_store()
             stats = store.get_stats()
             print(f"\n\033[33mMemory Stats:\033[0m")
-            print(f"  Evergreen: {stats['evergreen_chars']} chars")
+            print(f"  Index: {stats['evergreen_chars']} chars")
+            print(f"  Atomic files: {stats['atomic_files']} ({', '.join(stats.get('atomic_memory_files', []))})")
             print(f"  Daily files: {stats['daily_files']}")
             print(f"  Daily entries: {stats['daily_entries']}")
+            return True
+
+        # /remember <content> - 手动记住内容
+        elif cmd == "/remember":
+            if not arg:
+                print("\n\033[31mUsage: /remember <content>\033[0m")
+                return True
+            result = self.memory_store.write_memory(
+                content=arg,
+                category="manual",
+                session_id=self.session_store.current_session_id,
+                entry_type="memory",
+            )
+            print(f"\n\033[32m{result}\033[0m")
+            return True
+
+        # /distill [date] - 提炼 daily 到 @*.md
+        elif cmd == "/distill":
+            date = arg.strip() if arg else None
+            if date and not date.startswith("202"):
+                print("\n\033[31mUsage: /distill [YYYY-MM-DD]\033[0m")
+                return True
+            
+            print(f"\n\033[33mDistilling daily memories...\033[0m")
+            
+            # 加载 daily 内容
+            entries = self.memory_store.load_daily(date)
+            if not entries:
+                print(f"\n\033[33mNo daily entries found for {'today' if date is None else date}\033[0m")
+                return True
+            
+            print(f"  Found {len(entries)} entries")
+            
+            # 构建提炼任务
+            distill_result = self.memory_store.distill_to_atomic(date)
+            prompt = distill_result.get("prompt", "")
+            
+            if not prompt:
+                print("\n\033[31mFailed to generate distill prompt\033[0m")
+                return True
+            
+            # 调用 LLM 提炼
+            from eiClaw.client import get_client
+            client = get_client()
+            
+            messages = [
+                {"role": "user", "content": prompt}
+            ]
+            
+            try:
+                response = client.chat.completions.create(
+                    model=get_config().model_id,
+                    messages=messages,
+                    temperature=0.3,
+                )
+                distilled = response.choices[0].message.content
+                
+                # 解析 LLM 输出并追加到 @*.md
+                files_updated = []
+                current_category = None
+                
+                for line in distilled.split("\n"):
+                    line = line.strip()
+                    if line.startswith("[") and line.endswith("]"):
+                        current_category = line[1:-1].lower()
+                    elif line.startswith("- ") and current_category:
+                        content = line[2:].strip()
+                        if content:
+                            result = self.memory_store.append_to_atomic(current_category, content)
+                            if "Appended" in result:
+                                files_updated.append(current_category)
+                
+                print(f"\n\033[32mDistilled to {len(set(files_updated))} files:\033[0m")
+                for f in set(files_updated):
+                    print(f"  - {f}")
+                    
+                # 写入 summary 条目
+                self.memory_store.write_memory(
+                    content=f"Daily summary:\n{distilled}",
+                    category="summary",
+                    entry_type="summary",
+                )
+                print(f"\n\033[32mSummary saved to daily\033[0m")
+                
+            except Exception as exc:
+                print(f"\n\033[31mDistill failed: {exc}\033[0m")
             return True
 
         # /skills - 列出技能
@@ -757,6 +856,8 @@ class AgentRunner:
             print("  /agents            List Gateway agents")
             print("  /bindings          List Gateway bindings")
             print("  /memory            Show memory statistics")
+            print("  /remember <content> Remember important info")
+            print("  /distill [date]    Distill daily to @*.md")
             print("  /heartbeat         Show heartbeat status")
             print("  /cron              List cron jobs")
             print("  /queue             Show command queue status")

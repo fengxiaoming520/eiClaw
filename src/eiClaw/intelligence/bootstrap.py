@@ -12,7 +12,8 @@ Bootstrap（引导）系统负责在 agent 启动时加载工作区的各类配�
 - HEARTBEAT.md: 心跳任务配置
 - BOOTSTRAP.md: 引导额外配置
 - AGENTS.md: 多 agent 协作配置
-- MEMORY.md: 长期记忆内容
+
+注意：MEMORY 相关文件现在通过 memory/store.py 动态加载，不在此列表中。
 """
 
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import Optional
 from eiClaw.config import get_config
 
 # 默认引导文件列表 - 启动时加载的配置文件
+# 注意：MEMORY 相关文件现在通过 memory/store.py 动态加载
 BOOTSTRAP_FILES = [
     "SOUL.md",       # agent 个性/灵魂
     "IDENTITY.md",   # agent 身份定义
@@ -29,7 +31,7 @@ BOOTSTRAP_FILES = [
     "HEARTBEAT.md", # 心跳任务配置
     "BOOTSTRAP.md", # 引导额外配置
     "AGENTS.md",    # 多 agent 协作配置
-    "MEMORY.md",    # 长期记忆内容
+    # MEMORY.md 已移除 → 现在通过 memory/store.py 动态加载原子文件
 ]
 
 # 单个文件的最大字符数（防止超大文件）
