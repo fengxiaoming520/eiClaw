@@ -1,6 +1,6 @@
 # eiClaw
 
-AI Agent Gateway - 基于 claw0 构建，适配 OpenAI/DeepSeek API，增加企业级功能。
+AI Agent Gateway - 适配 OpenAI/DeepSeek API，增加企业级功能。
 
 ## 特性
 

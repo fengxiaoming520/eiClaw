@@ -118,6 +118,9 @@ class GatewayServer:
 
         self.tool_registry = ToolRegistry()
         self._event_loop: Optional[asyncio.AbstractEventLoop] = None
+        
+        # ResilienceRunner 实例（可选注入）
+        self._resilience_runner: Optional[Any] = None
 
     def set_tool_registry(self, registry: Any) -> None:
         """
@@ -127,6 +130,19 @@ class GatewayServer:
             registry: ToolRegistry 实例
         """
         self._tool_registry = registry
+
+    def set_resilience_runner(self, runner: Any) -> None:
+        """
+        设置 ResilienceRunner 实例。
+        
+        Gateway 将使用 ResilienceRunner 来处理 LLM 调用，
+        从而获得三层容错保护（Auth Rotation、Overflow Recovery、Tool-Use Loop）。
+        
+        Args:
+            runner: ResilienceRunner 实例
+        """
+        self._resilience_runner = runner
+        print(f"[Gateway] ResilienceRunner injected: {runner is not None}")
 
     @property
     def is_running(self) -> bool:
@@ -371,10 +387,12 @@ class GatewayServer:
         """
         运行 Agent 处理消息
         
-        实际的 Agent 调用逻辑，包含:
-        - 获取会话历史
-        - 调用 LLM 
-        - 广播 typing 状态
+        如果已注入 ResilienceRunner，则使用它进行三层容错处理：
+        - Layer 1: Auth Rotation（多 API Key 轮换）
+        - Layer 2: Overflow Recovery（上下文压缩）
+        - Layer 3: Tool-Use Loop（工具调用循环）
+        
+        否则降级到简单的直接调用。
         
         Args:
             agent_id: Agent ID
@@ -384,9 +402,6 @@ class GatewayServer:
         Returns:
             Agent 回复文本
         """
-        from eiClaw.client import get_client
-        from eiClaw.config import get_config
-
         async with self._semaphore:
             self._broadcast_typing(agent_id, True)
             try:
@@ -399,69 +414,119 @@ class GatewayServer:
                 if not agent:
                     return f"Error: agent '{agent_id}' not found"
                 
-                # 调用 LLM
-                config = get_config()
-                client = get_client()
-
                 # 获取工具注册表
                 tool_registry = getattr(self, '_tool_registry', None)
                 tools = tool_registry.get_schemas() if tool_registry else []
                 
-                # 多轮对话循环 (最多15轮)# 多轮对话循环 (最多15轮)
-                for _ in range(15):
-                    try:
-                        response = client.chat.completions.create(
-                            model=agent.effective_model,
-                            max_tokens=4096,
-                            messages=[{"role": "system", "content": agent.system_prompt()}] + list(messages),
-                        )
-                        
-                    except Exception as exc:
-                        # API 错误处理：移除最后一条消息
-                        while messages and messages[-1]["role"] != "user":
-                            messages.pop()
-                        if messages:
-                            messages.pop()
-                        return f"API Error: {exc}"
+                # 定义工具处理器
+                def tool_handler(name: str, args: dict) -> str:
+                    return self.tool_registry.process_tool_call(name, args)
                 
-                    # messages.append({"role": "assistant", "content": response.choices[0].message.content})
-
-                    finish_reason = response.choices[0].finish_reason
-                    if finish_reason == "stop":
-                        # 只有 stop 时才添加 assistant 消息
-                        messages.append({
-                            "role": "assistant", 
-                            "content": response.choices[0].message.content
-                        })
-                        return response.choices[0].message.content or "[无文本回复]"
-
-                    elif finish_reason == "tool_calls":
-                        tool_calls = response.choices[0].message.tool_calls
-                        assistant_msg = {
-                            "role": "assistant",
-                            "content": response.choices[0].message.content,
-                            "tool_calls": tool_calls
-                        }
-                        messages.append(assistant_msg)
-
-                        for tc in tool_calls:
-                            args = json.loads(tc.function.arguments)
-                            result = self.tool_registry.process_tool_call(tc.function.name, args)
-                            messages.append({
-                                "role": "tool",
-                                "tool_call_id": tc.id,
-                                "content": str(result),
-                            })
-                        continue
-
-                    else:
-                        return response.choices[0].message.content or f"[stop={finish_reason}]"
-
-                # 达到最大迭代次数
-                return "[最大迭代次数达到]"
+                # 检查是否注入了 ResilienceRunner
+                if self._resilience_runner is not None:
+                    # 使用 ResilienceRunner（带三层容错）
+                    return await self._run_agent_with_resilience(
+                        agent, messages, tools, tool_handler
+                    )
+                else:
+                    # 降级：使用原有逻辑
+                    return await self._run_agent_fallback(
+                        agent, messages, tools
+                    )
                 
             finally:
                 self._broadcast_typing(agent_id, False)
+
+    async def _run_agent_with_resilience(
+        self,
+        agent: Any,
+        messages: list,
+        tools: list,
+        tool_handler: callable,
+    ) -> str:
+        """使用 ResilienceRunner 执行 Agent（带三层容错）"""
+        
+        try:
+            # 使用异步的 ResilienceRunner
+            response, updated_messages = await self._resilience_runner.run_async(
+                system=agent.system_prompt(),
+                messages=list(messages),
+                tools=tools,
+                tool_handler=tool_handler,
+            )
+            
+            # 更新会话消息
+            messages.clear()
+            messages.extend(updated_messages)
+            
+            return response.choices[0].message.content or "[无文本回复]"
+            
+        except RuntimeError as exc:
+            # 所有配置都失败
+            return f"[All profiles exhausted: {exc}]"
+        except Exception as exc:
+            return f"[Resilience Error: {exc}]"
+
+    async def _run_agent_fallback(
+        self,
+        agent: Any,
+        messages: list,
+        tools: list,
+    ) -> str:
+        """降级：直接调用 LLM（无容错保护，仅保留原有逻辑）"""
+        from eiClaw.client import get_client
+        from eiClaw.config import get_config
+        
+        config = get_config()
+        client = get_client()
+        
+        # 多轮对话循环 (最多15轮)
+        for _ in range(15):
+            try:
+                response = client.chat.completions.create(
+                    model=agent.effective_model,
+                    max_tokens=4096,
+                    messages=[{"role": "system", "content": agent.system_prompt()}] + list(messages),
+                )
+            except Exception as exc:
+                # API 错误处理：移除最后一条消息
+                while messages and messages[-1]["role"] != "user":
+                    messages.pop()
+                if messages:
+                    messages.pop()
+                return f"API Error: {exc}"
+
+            finish_reason = response.choices[0].finish_reason
+            if finish_reason == "stop":
+                messages.append({
+                    "role": "assistant", 
+                    "content": response.choices[0].message.content
+                })
+                return response.choices[0].message.content or "[无文本回复]"
+
+            elif finish_reason == "tool_calls":
+                tool_calls = response.choices[0].message.tool_calls
+                assistant_msg = {
+                    "role": "assistant",
+                    "content": response.choices[0].message.content,
+                    "tool_calls": tool_calls
+                }
+                messages.append(assistant_msg)
+
+                for tc in tool_calls:
+                    args = json.loads(tc.function.arguments)
+                    result = self.tool_registry.process_tool_call(tc.function.name, args)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": str(result),
+                    })
+                continue
+
+            else:
+                return response.choices[0].message.content or f"[stop={finish_reason}]"
+
+        return "[最大迭代次数达到]"
 
     async def process_tool_calls(self, response: list[Any]) -> list[dict[str, Any]]:
         tool_calls = response.choices[0].message.tool_calls

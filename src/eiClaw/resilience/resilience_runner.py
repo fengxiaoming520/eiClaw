@@ -9,8 +9,10 @@ ResilienceRunner - 三层重试洋葱。
 适配 OpenAI API (DeepSeek)。
 """
 
+import asyncio
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
 
 from openai import OpenAI
@@ -319,3 +321,84 @@ class ResilienceRunner:
         self.total_failures = 0
         self.total_compactions = 0
         self.total_rotations = 0
+
+    # =========================================================================
+    # 异步支持：用于 Gateway 调用
+    # =========================================================================
+
+    async def run_async(
+        self,
+        system: str,
+        messages: List[Dict],
+        tools: Optional[List[Dict]] = None,
+        tool_handler: Optional[Callable[[str, Dict], str]] = None,
+    ) -> tuple[Any, List[Dict]]:
+        """异步执行三层重试洋葱。
+
+        将同步的 run() 方法包装到线程池中执行，
+        以支持 Gateway 的异步调用。
+
+        Args:
+            system: System prompt
+            messages: 对话消息列表
+            tools: 工具定义列表
+            tool_handler: 工具调用处理器函数
+
+        Returns:
+            (response, updated_messages)
+
+        Raises:
+            RuntimeError: 所有配置和备选模型都失败
+        """
+        loop = asyncio.get_event_loop()
+        
+        # 在线程池中执行同步的 run() 方法
+        return await loop.run_in_executor(
+            None,
+            lambda: self.run(
+                system=system,
+                messages=messages,
+                tools=tools,
+                tool_handler=tool_handler,
+            )
+        )
+
+    async def run_with_fallback(
+        self,
+        system: str,
+        messages: List[Dict],
+        tools: Optional[List[Dict]] = None,
+        tool_handler: Optional[Callable[[str, Dict], str]] = None,
+    ) -> tuple[Any, List[Dict]]:
+        """带降级的异步执行。
+
+        如果 ResilienceRunner 不可用（未初始化），降级到普通调用。
+        
+        Args:
+            system: System prompt
+            messages: 对话消息列表
+            tools: 工具定义列表
+            tool_handler: 工具调用处理器函数
+
+        Returns:
+            (response, updated_messages)
+        """
+        try:
+            return await self.run_async(
+                system=system,
+                messages=messages,
+                tools=tools,
+                tool_handler=tool_handler,
+            )
+        except Exception as exc:
+            # 降级：直接调用，不经过 Resilience
+            from eiClaw.client import get_client
+            client = get_client()
+            
+            # 简单的单次调用（无容错）
+            response = client.chat.completions.create(
+                model=self.model_id,
+                max_tokens=4096,
+                messages=[{"role": "system", "content": system}] + messages,
+            )
+            return response, messages
