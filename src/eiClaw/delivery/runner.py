@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """
 DeliveryRunner - 后台投递处理线程。
 
@@ -6,12 +7,15 @@ DeliveryRunner - 后台投递处理线程。
 - 支持指数退避重试
 - 启动时自动恢复未完成的任务
 - 统计投递成功/失败次数
+- 投递超时控制
+- 批量处理支持
 """
 
+import concurrent.futures
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional, Dict, List, Union
+from typing import Any, Callable, Optional, Dict, List
 
 from .queue import DeliveryQueue, QueuedDelivery, compute_backoff_ms, MAX_RETRIES
 
@@ -47,6 +51,8 @@ class DeliveryRunner:
         queue: DeliveryQueue,
         deliver_fn: Callable[[str, str, str], None],
         poll_interval: float = 1.0,
+        deliver_timeout: float = 30.0,
+        batch_size: int = 10,
     ):
         """初始化投递运行器。
         
@@ -54,10 +60,14 @@ class DeliveryRunner:
             queue: 投递队列
             deliver_fn: 投递函数，签名 (channel, to, text) -> None
             poll_interval: 轮询间隔（秒），默认 1 秒
+            deliver_timeout: 投递超时时间（秒），默认 30 秒
+            batch_size: 每批处理的最大数量，默认 10
         """
         self.queue = queue
         self.deliver_fn = deliver_fn
         self.poll_interval = poll_interval
+        self.deliver_timeout = deliver_timeout
+        self.batch_size = batch_size
         
         # 停止事件
         self._stop_event = threading.Event()
@@ -69,6 +79,7 @@ class DeliveryRunner:
         self.total_attempted = 0
         self.total_succeeded = 0
         self.total_failed = 0
+        self.total_timeouts = 0
 
     def start(self) -> None:
         """启动后台投递线程。
@@ -114,57 +125,87 @@ class DeliveryRunner:
             self._stop_event.wait(timeout=self.poll_interval)
 
     def _process_pending(self) -> None:
-        """处理所有到达重试时间的待投递条目。"""
+        """处理所有到达重试时间的待投递条目（批量模式）。"""
         pending = self.queue.load_pending()
         now = time.time()
 
+        # 收集可立即投递的条目
+        ready = []
         for entry in pending:
-            # 检查是否需要停止
             if self._stop_event.is_set():
                 break
-            
-            # 检查是否到达重试时间
-            if entry.next_retry_at > now:
-                continue
-            
-            # 执行投递
+            if entry.next_retry_at <= now:
+                ready.append(entry)
+            if len(ready) >= self.batch_size:
+                break
+        
+        for entry in ready:
             self._deliver(entry)
 
     def _deliver(self, entry: QueuedDelivery) -> None:
-        """执行单次投递。"""
+        """执行单次投递，带超时控制。"""
         self.total_attempted += 1
         
         try:
-            # 调用投递函数
-            self.deliver_fn(entry.channel, entry.to, entry.text)
+            # 使用线程池执行投递，超时控制
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(
+                    self.deliver_fn,
+                    entry.channel,
+                    entry.to,
+                    entry.text
+                )
+                future.result(timeout=self.deliver_timeout)
             
             # 投递成功
             self.queue.ack(entry.id)
             self.total_succeeded += 1
             
+        except concurrent.futures.TimeoutError:
+            # 超时视为失败
+            error_msg = f"Delivery timeout after {self.deliver_timeout}s"
+            self._handle_delivery_failure(entry, error_msg, is_timeout=True)
+            
         except Exception as exc:
-            # 投递失败
-            error_msg = str(exc)
-            self.queue.fail(entry.id, error_msg)
-            self.total_failed += 1
-            
-            # 计算重试信息
-            retry_info = f"retry {entry.retry_count + 1}/{MAX_RETRIES}"
-            
-            if entry.retry_count + 1 >= MAX_RETRIES:
-                # 永久失败
-                print(
-                    f"[delivery] Delivery {entry.id[:8]}... -> failed/ "
-                    f"({retry_info}): {error_msg}"
-                )
-            else:
-                # 暂时失败，等待重试
-                backoff = compute_backoff_ms(entry.retry_count + 1)
-                print(
-                    f"[delivery] Delivery {entry.id[:8]}... failed "
-                    f"({retry_info}), next retry in {backoff / 1000:.0f}s: "
-                    f"{error_msg}"
-                )
+            # 其他异常
+            self._handle_delivery_failure(entry, str(exc))
+    
+    def _handle_delivery_failure(
+        self, 
+        entry: QueuedDelivery, 
+        error_msg: str,
+        is_timeout: bool = False
+    ) -> None:
+        """统一处理投递失败。
+        
+        Args:
+            entry: 投递条目
+            error_msg: 错误信息
+            is_timeout: 是否为超时错误
+        """
+        self.queue.fail(entry.id, error_msg)
+        self.total_failed += 1
+        
+        if is_timeout:
+            self.total_timeouts += 1
+        
+        # 打印重试信息
+        retry_info = f"retry {entry.retry_count + 1}/{MAX_RETRIES}"
+        
+        if entry.retry_count + 1 >= MAX_RETRIES:
+            # 永久失败
+            print(
+                f"[delivery] Delivery {entry.id[:8]}... -> failed/ "
+                f"({retry_info}): {error_msg}"
+            )
+        else:
+            # 暂时失败，等待重试
+            backoff = compute_backoff_ms(entry.retry_count + 1)
+            print(
+                f"[delivery] Delivery {entry.id[:8]}... failed "
+                f"({retry_info}), next retry in {backoff / 1000:.0f}s: "
+                f"{error_msg}"
+            )
 
     def stop(self, timeout: float = 3.0) -> None:
         """停止后台投递线程。
@@ -198,6 +239,8 @@ class DeliveryRunner:
             - total_attempted: 总尝试次数
             - total_succeeded: 总成功次数
             - total_failed: 总失败次数
+            - total_timeouts: 超时次数
+            - running: 是否正在运行
         """
         pending = self.queue.load_pending()
         failed = self.queue.load_failed()
@@ -208,6 +251,7 @@ class DeliveryRunner:
             "total_attempted": self.total_attempted,
             "total_succeeded": self.total_succeeded,
             "total_failed": self.total_failed,
+            "total_timeouts": self.total_timeouts,
             "running": self._thread is not None and self._thread.is_alive(),
         }
 

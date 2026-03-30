@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """
 GatewayServer - WebSocket 网关服务器 + JSON-RPC 2.0 接口
 
@@ -5,6 +6,7 @@ GatewayServer - WebSocket 网关服务器 + JSON-RPC 2.0 接口
   - 提供 WebSocket 实时通信
   - JSON-RPC 2.0 标准接口
   - 支持消息发送、路由管理、Agent 管理、会话管理
+  - WebSocket 心跳检测，防止僵尸连接
 
 JSON-RPC 方法:
   - send: 发送消息到 Agent
@@ -53,10 +55,12 @@ class GatewayConfig:
         host: 监听主机名
         port: 监听端口
         max_concurrent: 最大并发 Agent 数量
+        heartbeat_timeout: 心跳超时时间（秒）
     """
     host: str = "localhost"
     port: int = 8765
     max_concurrent: int = 4
+    heartbeat_timeout: float = 60.0  # 心跳超时时间
 
 
 # =============================================================================
@@ -73,6 +77,7 @@ class GatewayServer:
     - Agent 配置管理
     - 会话管理
     - 实时状态推送 (typing 指示器)
+    - WebSocket 心跳检测，防止僵尸连接
     
     架构:
       WebSocket 客户端
@@ -108,7 +113,7 @@ class GatewayServer:
         self._bindings = bindings
         self._config = config or GatewayConfig()
         
-        self._clients: set[Any] = set()  # 连接的 WebSocket 客户端
+        self._clients: set = set()  # 连接的 WebSocket 客户端
         self._server: Optional[Any] = None
         self._running = False
         self._start_time = time.monotonic()
@@ -154,6 +159,11 @@ class GatewayServer:
         """服务器 URL"""
         return f"ws://{self._config.host}:{self._config.port}"
 
+    @property
+    def connected_clients(self) -> int:
+        """当前连接的客户端数量"""
+        return len(self._clients)
+
     async def start(self) -> bool:
         """
         启动 WebSocket 服务器
@@ -166,36 +176,28 @@ class GatewayServer:
         """
         try:
             import websockets
-            print("DEBUG: Starting websockets server...")
-            print(f"DEBUG: Websockets version: {websockets.__version__}")
+            print(f"[Gateway] Starting websockets server...")
+            print(f"[Gateway] Websockets version: {websockets.__version__}")
         except ImportError:
             raise RuntimeError("websockets 未安装: pip install websockets")
         
         self._start_time = time.monotonic()
         self._running = True
-        # 保存当前事件循环的引用
         self._event_loop = asyncio.get_event_loop()
+        
         try:
-            print(f"DEBUG: Attempting to start server on {self._config.host}:{self._config.port}")
-            
             self._server = await websockets.serve(
                 self._handle,
                 self._config.host,
                 self._config.port,
                 reuse_address=True,
-                ping_interval=30,
-                ping_timeout=60,
+                ping_interval=30,  # 每 30 秒发送一次 ping
+                ping_timeout=self._config.heartbeat_timeout,
             )
-            print(f"DEBUG: Server started on {self._config.host}:{self._config.port}")
-            print(f"DEBUG: Server sockets: {self._server.sockets}")
-            for sock in self._server.sockets:
-                print(f"DEBUG: Socket: {sock}")
-                print(f"DEBUG: Socket family: {sock.family}")
-                print(f"DEBUG: Socket type: {sock.type}")
-                print(f"DEBUG: Socket proto: {sock.proto}")
-                print(f"DEBUG: Socket laddr: {sock.getsockname()}")
+            print(f"[Gateway] Server started on {self._config.host}:{self._config.port}")
+            print(f"[Gateway] Heartbeat timeout: {self._config.heartbeat_timeout}s")
         except Exception as e:
-            print(f"DEBUG: Server start error: {e}")
+            print(f"[Gateway] Server start error: {e}")
             import traceback
             traceback.print_exc()
             raise
@@ -205,40 +207,55 @@ class GatewayServer:
         """停止 WebSocket 服务器"""
         if self._server:
             self._server.close()
-            # 直接关闭服务器，不等待完全关闭，避免事件循环冲突
             self._running = False
 
     async def _handle(self, ws: Any, path: str = "") -> None:
         """
-        处理 WebSocket 连接
+        处理 WebSocket 连接（带心跳检测）
         
         - 客户端连接时加入客户端列表
         - 接收消息并派发到 JSON-RPC 处理器
+        - 超时检测：60秒无消息则断开连接
         - 客户端断开时从列表移除
         
         Args:
             ws: WebSocket 连接
             path: 连接路径
         """
-        print(f"DEBUG: New connection from {ws}")
-        print(f"DEBUG: Connection path: {path}")
+        client_id = id(ws)
+        print(f"[Gateway] Client {client_id} connected from {path}")
         self._clients.add(ws)
+        
         try:
-            print("DEBUG: Connection established, waiting for messages...")
-            async for raw in ws:
-                print(f"DEBUG: Received message: {raw}")
+            while True:
+                try:
+                    # 等待消息，最多等待 heartbeat_timeout 秒
+                    raw = await asyncio.wait_for(
+                        ws.recv(), 
+                        timeout=self._config.heartbeat_timeout
+                    )
+                except asyncio.TimeoutError:
+                    # 超时，发送 ping 检测连接
+                    try:
+                        await ws.ping()
+                        print(f"[Gateway] Client {client_id} heartbeat OK")
+                        continue
+                    except Exception as ping_err:
+                        print(f"[Gateway] Client {client_id} ping failed: {ping_err}")
+                        break
+                
+                # 处理消息
                 resp = await self._dispatch(raw)
                 if resp:
-                    print(f"DEBUG: Sending response: {resp}")
                     await ws.send(json.dumps(resp))
-            print("DEBUG: Connection closed by client")
+                    
+        except websockets.exceptions.ConnectionClosed as cc:
+            print(f"[Gateway] Client {client_id} connection closed: code={cc.code}, reason={cc.reason}")
         except Exception as e:
-            print(f"DEBUG: WebSocket handle ERROR: {e}")
-            import traceback
-            traceback.print_exc()
+            print(f"[Gateway] Client {client_id} error: {e}")
         finally:
-            print("DEBUG: Cleaning up connection")
             self._clients.discard(ws)
+            print(f"[Gateway] Client {client_id} removed, remaining: {len(self._clients)}")
 
     def _broadcast_typing(self, agent_id: str, typing: bool) -> None:
         """
@@ -528,7 +545,7 @@ class GatewayServer:
 
         return "[最大迭代次数达到]"
 
-    async def process_tool_calls(self, response: list[Any]) -> list[dict[str, Any]]:
+    async def process_tool_calls(self, response: list) -> list:
         tool_calls = response.choices[0].message.tool_calls
         
         assistant_msg = {
@@ -587,7 +604,7 @@ class GatewayServer:
         )
         return {"ok": removed}
 
-    async def _m_bind_list(self, p: dict) -> list[dict]:
+    async def _m_bind_list(self, p: dict) -> list:
         """
         列出所有路由绑定
         
@@ -604,7 +621,7 @@ class GatewayServer:
             for b in self._bindings.list_all()
         ]
 
-    async def _m_agents(self, p: dict) -> list[dict]:
+    async def _m_agents(self, p: dict) -> list:
         """
         列出所有 Agent
         
@@ -683,6 +700,7 @@ class GatewayServer:
           - connected_clients: 连接的客户端数量
           - agent_count: Agent 数量
           - binding_count: 绑定数量
+          - heartbeat_timeout: 心跳超时设置
         """
         return {
             "running": self._running,
@@ -690,5 +708,6 @@ class GatewayServer:
             "connected_clients": len(self._clients),
             "agent_count": len(self._pool.list_agents()),
             "binding_count": len(self._bindings.list_all()),
+            "heartbeat_timeout": self._config.heartbeat_timeout,
+            "pool_stats": self._pool.get_stats(),
         }
-

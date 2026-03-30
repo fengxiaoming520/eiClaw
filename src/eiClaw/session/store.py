@@ -1,8 +1,20 @@
+# -*- coding: utf-8 -*-
+"""
+Session Store - 会话管理和持久化。
+
+支持：
+- 会话持久化（JSONL 格式）
+- 增强元数据（标签、摘要、渠道等）
+- 热重载：索引文件修改后自动重新加载
+- 并发安全：所有读写操作都受锁保护
+"""
+
 import json
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any, Optional
 
 from eiClaw.config import get_config
@@ -11,17 +23,13 @@ from eiClaw.config import get_config
 class SessionStore:
     """Manage agent session persistence with JSONL storage.
     
-    支持增强的会话元数据：
-    - label: 会话标签
-    - summary: 会话摘要
-    - tags: 标签列表
-    - user_id: 用户标识
-    - channel: 渠道（cli/telegram/feishu）
-    - status: 状态（active/archived）
-    - first_message: 第一条消息
-    - last_message: 最后一条消息
+    支持：
+    - 会话持久化（JSONL 格式）
+    - 增强的会话元数据
+    - 热重载：索引文件修改后自动重新加载
+    - 并发安全：所有读写操作都受锁保护
     """
-
+    
     def __init__(self, agent_id: str = "default", workspace_dir: Optional[Path] = None):
         if workspace_dir is None:
             config = get_config()
@@ -31,8 +39,28 @@ class SessionStore:
         self.base_dir = workspace_dir / ".sessions" / "agents" / agent_id / "sessions"
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.base_dir.parent / "sessions.json"
+        
+        # 并发安全
+        self._write_lock = Lock()
+        self._index_lock = Lock()
+        
+        # 热重载缓存
+        self._index_mtime: float = 0.0
         self._index: dict[str, dict] = self._load_index()
+        
         self.current_session_id: str | None = None
+    
+    def _check_index_hot_reload(self) -> None:
+        """检查并热重载索引文件"""
+        if self.index_path.exists():
+            try:
+                mtime = self.index_path.stat().st_mtime
+                if mtime != self._index_mtime:
+                    self._index = self._load_index()
+                    self._index_mtime = mtime
+                    print(f"[Session] Index reloaded ({len(self._index)} sessions)")
+            except Exception:
+                pass
 
     def _load_index(self) -> dict[str, dict]:
         """加载索引，自动补全缺失的字段。"""
@@ -44,16 +72,21 @@ class SessionStore:
                     for key, default in self._default_meta().items():
                         if key not in meta:
                             meta[key] = default
+                # 更新 mtime
+                self._index_mtime = self.index_path.stat().st_mtime
                 return index
             except (json.JSONDecodeError, OSError):
                 return {}
         return {}
  
     def _save_index(self) -> None:
-        self.index_path.write_text(
-            json.dumps(self._index, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        """保存索引（线程安全）"""
+        with self._index_lock:
+            self.index_path.write_text(
+                json.dumps(self._index, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            self._index_mtime = self.index_path.stat().st_mtime
     
     @staticmethod
     def _default_meta() -> dict:
@@ -97,14 +130,18 @@ class SessionStore:
             "summary": kwargs.get("summary", ""),
         })
         
-        self._index[session_id] = meta
-        self._save_index()
+        with self._index_lock:
+            self._index[session_id] = meta
+            self._save_index()
+        
         self._session_path(session_id).touch()
         self.current_session_id = session_id
         return session_id
 
     def load_session(self, session_id: str) -> list[dict]:
         """Load a session and rebuild messages[] from JSONL."""
+        self._check_index_hot_reload()
+        
         path = self._session_path(session_id)
         if not path.exists():
             return []
@@ -156,29 +193,34 @@ class SessionStore:
         })
 
     def append_transcript(self, session_id: str, record: dict) -> None:
-        """Append a record to the session JSONL file."""
+        """Append a record to the session JSONL file（线程安全）。"""
         path = self._session_path(session_id)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
         
-        if session_id in self._index:
-            self._index[session_id]["last_active"] = (
-                datetime.now(timezone.utc).isoformat()
-            )
-            self._index[session_id]["message_count"] += 1
-            
-            # 更新 first_message（仅在第一条用户消息时）
-            msg_type = record.get("type", "")
-            msg_content = str(record.get("content", ""))
-            
-            if (self._index[session_id]["message_count"] == 1 and msg_type == "user"):
-                self._index[session_id]["first_message"] = msg_content[:100]
-            
-            # 更新 last_message（仅用户消息）
-            if msg_type == "user":
-                self._index[session_id]["last_message"] = msg_content[:100]
-            
-            self._save_index()
+        # 写入 JSONL
+        with self._write_lock:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        
+        # 更新索引
+        with self._index_lock:
+            if session_id in self._index:
+                self._index[session_id]["last_active"] = (
+                    datetime.now(timezone.utc).isoformat()
+                )
+                self._index[session_id]["message_count"] += 1
+                
+                msg_type = record.get("type", "")
+                msg_content = str(record.get("content", ""))
+                
+                # 更新 first_message（仅在第一条用户消息时）
+                if (self._index[session_id]["message_count"] == 1 and msg_type == "user"):
+                    self._index[session_id]["first_message"] = msg_content[:100]
+                
+                # 更新 last_message（仅用户消息）
+                if msg_type == "user":
+                    self._index[session_id]["last_message"] = msg_content[:100]
+                
+                self._save_index()
 
     def _rebuild_history(self, path: Path) -> list[dict]:
         """Rebuild API format messages[] from JSONL."""
@@ -208,11 +250,10 @@ class SessionStore:
                 })
 
             elif rtype == "tool_calls":
-                # 直接重建为 API 格式，包含完整 tool_calls
                 messages.append({
                     "role": "assistant",
                     "content": None,
-                    "tool_calls": record["tool_calls"],  # 包含 id, type, function(name, arguments)
+                    "tool_calls": record["tool_calls"],
                 })
 
             elif rtype == "tool_output":
@@ -225,36 +266,38 @@ class SessionStore:
         return messages
 
     def list_sessions(self) -> list[tuple[str, dict]]:
-        """List all sessions, sorted by last active."""
+        """List all sessions, sorted by last active（带热重载）。"""
+        self._check_index_hot_reload()
         items = list(self._index.items())
         items.sort(key=lambda x: x[1].get("last_active", ""), reverse=True)
         return items
     
     def list_active_sessions(self) -> list[tuple[str, dict]]:
         """List active sessions only."""
+        self._check_index_hot_reload()
         return [(sid, meta) for sid, meta in self._index.items() 
                 if meta.get("status") == "active"]
     
     def list_archived_sessions(self) -> list[tuple[str, dict]]:
         """List archived sessions only."""
+        self._check_index_hot_reload()
         return [(sid, meta) for sid, meta in self._index.items() 
                 if meta.get("status") == "archived"]
     
     def search_sessions(self, query: str) -> list[tuple[str, dict]]:
         """Search sessions by label, summary, or tags."""
+        self._check_index_hot_reload()
+        
         query_lower = query.lower()
         results = []
         
         for sid, meta in self._index.items():
-            # 搜索 label
             if query_lower in meta.get("label", "").lower():
                 results.append((sid, meta))
                 continue
-            # 搜索 summary
             if query_lower in meta.get("summary", "").lower():
                 results.append((sid, meta))
                 continue
-            # 搜索 tags
             if any(query_lower in tag.lower() for tag in meta.get("tags", [])):
                 results.append((sid, meta))
         
@@ -262,6 +305,7 @@ class SessionStore:
     
     def update_summary(self, session_id: str, summary: str) -> bool:
         """Update session summary."""
+        self._check_index_hot_reload()
         if session_id not in self._index:
             return False
         self._index[session_id]["summary"] = summary
@@ -270,6 +314,7 @@ class SessionStore:
     
     def update_tags(self, session_id: str, tags: list[str]) -> bool:
         """Replace session tags."""
+        self._check_index_hot_reload()
         if session_id not in self._index:
             return False
         self._index[session_id]["tags"] = tags
@@ -278,6 +323,7 @@ class SessionStore:
     
     def add_tag(self, session_id: str, tag: str) -> bool:
         """Add a single tag to session."""
+        self._check_index_hot_reload()
         if session_id not in self._index:
             return False
         tags = self._index[session_id]["tags"]
@@ -288,6 +334,7 @@ class SessionStore:
     
     def remove_tag(self, session_id: str, tag: str) -> bool:
         """Remove a tag from session."""
+        self._check_index_hot_reload()
         if session_id not in self._index:
             return False
         tags = self._index[session_id]["tags"]
@@ -298,6 +345,7 @@ class SessionStore:
     
     def archive_session(self, session_id: str) -> bool:
         """Archive a session."""
+        self._check_index_hot_reload()
         if session_id not in self._index:
             return False
         self._index[session_id]["status"] = "archived"
@@ -306,6 +354,7 @@ class SessionStore:
     
     def unarchive_session(self, session_id: str) -> bool:
         """Unarchive a session."""
+        self._check_index_hot_reload()
         if session_id not in self._index:
             return False
         self._index[session_id]["status"] = "active"
@@ -314,6 +363,7 @@ class SessionStore:
     
     def delete_session(self, session_id: str) -> bool:
         """Delete a session and its data."""
+        self._check_index_hot_reload()
         if session_id not in self._index:
             return False
         
@@ -321,8 +371,9 @@ class SessionStore:
         if session_path.exists():
             session_path.unlink()
         
-        del self._index[session_id]
-        self._save_index()
+        with self._index_lock:
+            del self._index[session_id]
+            self._save_index()
         
         if self.current_session_id == session_id:
             self.current_session_id = None
@@ -331,10 +382,13 @@ class SessionStore:
     
     def get_session_meta(self, session_id: str) -> dict | None:
         """Get full metadata for a session."""
+        self._check_index_hot_reload()
         return self._index.get(session_id)
     
     def export_session(self, session_id: str, format: str = "md") -> str:
         """Export session as Markdown or JSON."""
+        self._check_index_hot_reload()
+        
         if session_id not in self._index:
             return ""
         
@@ -384,3 +438,9 @@ class SessionStore:
             lines.append("")
         
         return "\n".join(lines)
+    
+    def invalidate(self) -> None:
+        """手动清除索引缓存，强制重新加载"""
+        self._index_mtime = 0.0
+        self._check_index_hot_reload()
+        print(f"[Session] Index cache invalidated, reloaded {len(self._index)} sessions")

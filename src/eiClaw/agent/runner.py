@@ -1,9 +1,19 @@
+# -*- coding: utf-8 -*-
+"""
+Agent Runner - 主运行器，整合所有模块。
+
+支持：
+- 热重载：定期检查配置文件变化
+- 生命周期管理：统一的启停控制
+- 统一配置：减少重复代码
+"""
+
 import json
 import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from eiClaw.client import get_client
 from eiClaw.config import get_config
@@ -40,9 +50,38 @@ LANE_HEARTBEAT = "heartbeat"
 LANE_CRON = "cron"
 
 
-class AgentRunner:
-    """Full agent runner with all modules integrated."""
+class RunnerConfig:
+    """Runner 统一配置类"""
+    
+    def __init__(self, config=None):
+        if config is None:
+            config = get_config()
+        
+        # Heartbeat 配置
+        self.heartbeat_interval = getattr(config, 'heartbeat_interval', 1800.0)
+        self.heartbeat_active_start = getattr(config, 'heartbeat_active_start', 9)
+        self.heartbeat_active_end = getattr(config, 'heartbeat_active_end', 22)
+        self.heartbeat_timeout = getattr(config, 'heartbeat_timeout', 60.0)
+        
+        # Gateway 配置
+        self.gateway_enabled = getattr(config, 'gateway_enabled', False)
+        self.gateway_port = getattr(config, 'gateway_port', 8765)
+        
+        # 热重载配置
+        self.reload_interval = 60.0  # 秒
+        
+        # 统计配置
+        self.stats_enabled = True
 
+
+class AgentRunner:
+    """Full agent runner with all modules integrated.
+    
+    支持：
+    - 热重载：定期检查配置文件变化
+    - 生命周期管理：统一的启停控制
+    """
+    
     def __init__(self, workspace_dir: Optional[Path] = None, agent_id: str = "default") -> None:
         if workspace_dir is None:
             config = get_config()
@@ -50,6 +89,9 @@ class AgentRunner:
 
         self.workspace_dir = workspace_dir
         self.agent_id = agent_id
+
+        # ===== 统一配置 =====
+        self.config = RunnerConfig()
 
         # Initialize components
         self.command_queue = CommandQueue()
@@ -73,7 +115,7 @@ class AgentRunner:
         self.session_store = SessionStore(agent_id=agent_id, workspace_dir=workspace_dir)
         self.context_guard = ContextGuard()
         
-        # Memory store - 使用正确的 workspace_dir
+        # Memory store
         self.memory_store = MemoryStore(workspace_dir)
 
         # ===== Resilience: 多 API Key 配置 =====
@@ -89,7 +131,7 @@ class AgentRunner:
                 base_url=config.deepseek_base_url,
             ))
         
-        # 备选 API Keys（从环境变量读取）
+        # 备选 API Keys
         key2 = os.getenv("DEEPSEEK_API_KEY_2")
         if key2:
             profiles.append(AuthProfile(
@@ -108,12 +150,13 @@ class AgentRunner:
                 base_url=os.getenv("DEEPSEEK_BASE_URL_3"),
             ))
         
-        self.profile_manager = ProfileManager(profiles)
+        self.profile_manager = ProfileManager()
+        self.profile_manager._profiles = profiles
         
-        # 模拟失败实例（用于测试）
+        # 模拟失败实例
         self.simulated_failure = SimulatedFailure()
         
-        # ResilienceRunner（三层重试洋葱）
+        # ResilienceRunner
         self.resilience_runner = ResilienceRunner(
             profile_manager=self.profile_manager,
             model_id=config.model_id,
@@ -125,15 +168,16 @@ class AgentRunner:
         self.heartbeat = HeartbeatRunner(
             workspace=workspace_dir,
             command_queue=self.command_queue,
-            interval=get_config().heartbeat_interval,
+            interval=self.config.heartbeat_interval,
             active_hours=(
-                get_config().heartbeat_active_start,
-                get_config().heartbeat_active_end,
+                self.config.heartbeat_active_start,
+                self.config.heartbeat_active_end,
             ),
+            heartbeat_timeout=self.config.heartbeat_timeout,
         )
         self.cron_svc = CronService(workspace_dir / "CRON.json", self.command_queue)
 
-        # Agent state - load last session or create new
+        # Agent state
         sessions = self.session_store.list_sessions()
         if sessions:
             self.messages = self.session_store.load_session(sessions[0][0])
@@ -143,10 +187,9 @@ class AgentRunner:
         self._running = False
 
         self.channel_manager = ChannelManager()
-        # CLI 模式不需要可靠投递，使用 register_raw 保持同步发送
         self.channel_manager.register_raw(CLIChannel())
 
-        # ===== 注册飞书 WebSocket 通道（如果配置了）=====
+        # ===== 飞书 WebSocket 通道 =====
         self._feishu_ws_channel = None
         if HAS_FEISHU_WS:
             feishu_app_id = os.getenv("FEISHU_APP_ID")
@@ -168,19 +211,33 @@ class AgentRunner:
                     self.channel_manager.register_raw(self._feishu_ws_channel)
                 except Exception as e:
                     print(f"[Feishu] Failed to start WebSocket channel: {e}")
-        # ===== 飞书通道注册完成 =====
+
+        # ===== 生命周期管理 =====
+        self._started: bool = False
+        self._start_time: float = 0.0
+        self._components: List[Any] = []
+        
+        # ===== 热重载检查 =====
+        self._last_reload_check: float = 0.0
+        self._reload_interval: float = self.config.reload_interval
 
         self._init_gateway()
+        
+        # 注册组件到生命周期管理
+        self._register_component(self.heartbeat)
+        self._register_component(self.cron_svc)
+    
+    def _register_component(self, component: Any) -> None:
+        """注册需要生命周期管理的组件"""
+        self._components.append(component)
     
     def _init_gateway(self) -> None:
         """Initialize Gateway components."""
         config = get_config()
         
-        # Create binding table and agent pool
         self.gateway_bindings = BindingTable()
         self.gateway_pool = AgentPool()
         
-        # Register this agent as main
         self.gateway_pool.register(AgentConfig(
             id=self.agent_id,
             name=self.agent_id.title(),
@@ -189,7 +246,6 @@ class AgentRunner:
             dm_scope="per-peer",
         ))
 
-        # Add default binding
         from eiClaw.gateway.binding import Binding
         self.gateway_bindings.add(Binding(
             agent_id=self.agent_id,
@@ -199,34 +255,67 @@ class AgentRunner:
             priority=0,
         ))
         
-        # Create Gateway server - 使用配置中的端口
         self.gateway = GatewayServer(
             self.gateway_pool,
             self.gateway_bindings,
-            GatewayConfig(host="localhost", port=config.gateway_port),
+            GatewayConfig(host="localhost", port=self.config.gateway_port),
         )
         
-        # Inject tool registry
         self.gateway.set_tool_registry(self.tool_registry)
-        
-        # Inject ResilienceRunner for three-layer fault tolerance
         self.gateway.set_resilience_runner(self.resilience_runner)
+        
+        # 注册 Gateway 到生命周期管理
+        self._register_component(self.gateway)
+    
+    def _check_hot_reload(self) -> None:
+        """定期检查热重载"""
+        now = time.time()
+        if now - self._last_reload_check < self._reload_interval:
+            return
+        
+        self._last_reload_check = now
+        changed = False
+        
+        # 检查 Bootstrap
+        if self.bootstrap_loader.reload_if_changed():
+            self.bootstrap_data = self.bootstrap_loader.load_all(mode="full")
+            changed = True
+        
+        # 检查 Skills
+        if self.skills_manager.discover_if_changed():
+            self.skills_block = self.skills_manager.format_prompt_block()
+            changed = True
+        
+        # 检查 Memory
+        self.memory_store.invalidate()
+        
+        # 检查 Session 索引
+        self.session_store.invalidate()
+        
+        if changed:
+            print("[Agent] Intelligence components reloaded")
 
-    def build_system_prompt(self, memory_context: str = "") -> str:
-        """Build system prompt with current context."""
+    def build_system_prompt(self, memory_context: str = "", skill_query: str = "") -> str:
+        """Build system prompt with current context.
+        
+        Args:
+            memory_context: 记忆上下文
+            skill_query: 技能查询词（用于渐进式披露）
+        """
+        # 渐进式披露：根据用户查询获取相关技能
+        skills_block = self.skills_manager.format_skills_for_context(skill_query)
+        
         return build_system_prompt(
             mode="full",
             bootstrap=self.bootstrap_data,
-            skills_block=self.skills_block,
+            skills_block=skills_block,
             memory_context=memory_context,
             workspace_dir=self.workspace_dir,
         )
     
-    
     def process_tool_calls(self, response: list[Any]) -> list[dict[str, Any]]:
         tool_calls = response.choices[0].message.tool_calls
 
-        # 转换为 dict 格式再保存
         tool_calls_as_dicts = []
         for tc in tool_calls:
             tool_calls_as_dicts.append({
@@ -234,18 +323,18 @@ class AgentRunner:
                 "type": "function",
                 "function": {
                     "name": tc.function.name,
-                    "arguments": tc.function.arguments  # JSON 字符串
+                    "arguments": tc.function.arguments
                 }
             })
         
-        self.session_store.save_tool_calls(tool_calls_as_dicts)  # 保存 tool_calls
+        self.session_store.save_tool_calls(tool_calls_as_dicts)
             
         assistant_msg = {
             "role": "assistant",
             "content": response.choices[0].message.content,
             "tool_calls": tool_calls
         }
-        messages= [assistant_msg]
+        messages = [assistant_msg]
 
         for tc in tool_calls:
             args = json.loads(tc.function.arguments)
@@ -282,9 +371,14 @@ class AgentRunner:
             )
         ) -> str:
         """Run a single turn with the user."""
+        # 热重载检查
+        self._check_hot_reload()
+        
         # Auto recall memories
         memory_context = self._auto_recall(user_input)
-        system_prompt = self.build_system_prompt(memory_context)
+        
+        # 构建系统提示（渐进式披露：传入用户查询）
+        system_prompt = self.build_system_prompt(memory_context, skill_query=user_input)
 
         if not any(m.get("role") == "system" for m in self.messages):
             self.messages.insert(0, {"role": "system", "content": system_prompt})
@@ -292,13 +386,10 @@ class AgentRunner:
         self.messages.append({"role": "user", "content": user_input})
         self.session_store.save_turn("user", user_input)
 
-        # ===== 使用 ResilienceRunner（三层重试洋葱）=====
-        # 工具处理器
         def tool_handler(name: str, args: dict) -> str:
             return self.tool_registry.process_tool_call(name, args)
 
         try:
-            # 使用 ResilienceRunner 处理 API 调用
             response, self.messages = self.resilience_runner.run(
                 system=system_prompt,
                 messages=self.messages,
@@ -314,7 +405,6 @@ class AgentRunner:
                 self.messages.pop()
             return f"[API Error: {exc}]"
 
-        # 处理响应
         finish_reason = response.choices[0].finish_reason
         if finish_reason == "stop":
             result = response.choices[0].message.content
@@ -340,7 +430,11 @@ class AgentRunner:
 
     def start(self) -> None:
         """Start the agent runner."""
-        self._running = True
+        if self._started:
+            return
+        
+        self._started = True
+        self._start_time = time.time()
         self.heartbeat.start()
 
         # Start cron tick loop
@@ -356,54 +450,79 @@ class AgentRunner:
 
         threading.Thread(target=cron_loop, daemon=True, name="cron-tick").start()
         
-        # 自动启动 Gateway（如果配置了）
-        config = get_config()
-        if config.gateway_enabled:
+        # 自动启动 Gateway
+        if self.config.gateway_enabled:
             self.start_gateway()
             print(f"\n\033[32m[Auto] Gateway started: {self.gateway.url}\033[0m")
 
     def stop(self) -> None:
         """Stop the agent runner."""
-        self._running = False
+        if not self._started:
+            return
+        
+        self._started = False
         self.heartbeat.stop()
         self._cron_stop.set()
         self.command_queue.wait_for_all(timeout=3.0)
-        # Close all channels
         self.channel_manager.close_all()
-        # Stop Gateway if running
-        if hasattr(self, 'gateway') and self.gateway.is_running:
-            import asyncio
-            try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(self.gateway.stop())
-            except Exception as e:
-                pass
+        
+        # 停止所有组件
+        for component in reversed(self._components):
+            if hasattr(component, 'stop'):
+                try:
+                    if hasattr(component, 'is_running'):
+                        if component.is_running:
+                            component.stop()
+                    else:
+                        component.stop()
+                except Exception as e:
+                    pass
+
+    @property
+    def is_running(self) -> bool:
+        """Agent 是否在运行"""
+        return self._started
+    
+    @property
+    def uptime(self) -> float:
+        """Agent 运行时间（秒）"""
+        if not self._started:
+            return 0.0
+        return time.time() - self._start_time
+    
+    def health_status(self) -> dict:
+        """健康状态"""
+        return {
+            "running": self._started,
+            "uptime": round(self.uptime, 1),
+            "components": {
+                "heartbeat": self.heartbeat.status(),
+                "profiles": self.profile_manager.get_stats(),
+                "resilience": self.resilience_runner.get_stats(),
+            }
+        }
 
     async def start_gateway_async(self) -> bool:
         """Start the Gateway WebSocket server asynchronously."""
         return await self.gateway.start()
 
     def start_gateway(self) -> bool:
-        """Start the Gateway WebSocket server with proper loop management."""
+        """Start the Gateway WebSocket server."""
         import asyncio
-        import threading
         
-        # 防止重复启动
         if (hasattr(self, '_gateway_thread') and 
             self._gateway_thread is not None and 
             self._gateway_thread.is_alive()):
             return True
         
         def start_server():
-            # 创建独立事件循环
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             self._gateway_loop = loop
             
             try:
                 loop.run_until_complete(self.gateway.start())
-                loop.run_forever()  # 保持循环运行
+                loop.run_forever()
             except Exception as e:
                 print(f"Error starting gateway server: {e}")
             finally:
@@ -435,20 +554,18 @@ class AgentRunner:
 
     def run(self) -> None:
         """Run the agent in REPL mode with slash commands."""
-        import time
-        
         cli = self.channel_manager.get("cli")
         feishu = self.channel_manager.get("feishu_ws")
         
         print("=" * 60)
         print("  eiClaw Agent")
-        print("  Commands: /new, /list, /switch, /context, /channels, /gateway, /agents, /bindings, /memory, /skills, /bootstrap, /reload,  /help")
+        print("  Commands: /new, /list, /switch, /context, /channels, /gateway, /agents, /bindings, /memory, /skills, /bootstrap, /reload, /health, /help")
         print("  Type 'quit' or 'exit' to exit")
         print("=" * 60)
         print()
 
         while True:
-            # 先检查飞书消息
+            # 检查飞书消息
             if feishu:
                 feishu_msg = feishu.receive()
                 if feishu_msg:
@@ -458,7 +575,7 @@ class AgentRunner:
                         feishu.send(feishu_msg.peer_id, result)
                         print(f"\n\033[36m[Feishu] Sent: {result[:50]}...\033[0m")
             
-            # 再检查 CLI 消息
+            # 检查 CLI 消息
             msg = cli.receive()
             
             if msg is None:
@@ -482,6 +599,8 @@ class AgentRunner:
             result = self.run_turn(user_input)
             if result:
                 cli.send(msg.peer_id, result)
+
+    # ===== REPL 命令处理（保持原有功能）=====
     
     def handle_repl_command(self, command: str) -> bool:
         """Handle /-prefixed commands. Returns True if handled."""
@@ -489,7 +608,6 @@ class AgentRunner:
         cmd = parts[0].lower()
         arg = parts[1] if len(parts) > 1 else ""
 
-        # /new [label] - Create new session
         if cmd == "/new":
             label = arg or ""
             sid = self.session_store.create_session(label)
@@ -498,7 +616,6 @@ class AgentRunner:
             print(f"\n\033[35m[Created new session: {sid}]{label_info}\033[0m")
             return True
 
-        # /list - List all sessions
         elif cmd == "/list":
             sessions = self.session_store.list_sessions()
             if not sessions:
@@ -523,7 +640,6 @@ class AgentRunner:
                         print(f"      summary: {summary[:40]}...")
             return True
 
-        # /switch <id> - Switch session
         elif cmd == "/switch":
             if not arg:
                 print("\n\033[31mUsage: /switch <label>\033[0m")
@@ -549,7 +665,6 @@ class AgentRunner:
                 print(f"\n\033[35m[Switched to session: {sid}] ({label})\033[0m")
             return True
 
-        # /context - Show context usage
         elif cmd == "/context":
             estimated = self.context_guard.estimate_messages_tokens(self.messages)
             pct = (estimated / self.context_guard.max_tokens) * 100
@@ -562,13 +677,11 @@ class AgentRunner:
             print(f"  Messages: {len(self.messages)}")
             return True
         
-        # /channels - List all channels
         elif cmd == "/channels":
             for name in self.channel_manager.list_channels():
                 print(f"  - {name}")
             return True
         
-        # /gateway - Start/stop/restart Gateway server
         elif cmd == "/gateway":
             action = arg.strip().lower()
             
@@ -598,7 +711,6 @@ class AgentRunner:
                 print("  Use /gateway start to start it")
             return True
     
-        # /agents - List Gateway agents
         elif cmd == "/agents":
             agents = self.gateway_pool.list_agents()
             if not agents:
@@ -609,7 +721,6 @@ class AgentRunner:
                     print(f"  - {a.id}: {a.name} (model={a.effective_model}, scope={a.dm_scope})")
             return True
 
-        # /bindings - List Gateway bindings
         elif cmd == "/bindings":
             bindings = self.gateway_bindings.list_all()
             if not bindings:
@@ -620,7 +731,6 @@ class AgentRunner:
                     print(f"  - agent={b.agent_id}, tier={b.tier}, {b.match_key}={b.match_value}, priority={b.priority}")
             return True
         
-        # /memory - 查看记忆统计
         elif cmd == "/memory":
             store = get_memory_store()
             stats = store.get_stats()
@@ -631,7 +741,6 @@ class AgentRunner:
             print(f"  Daily entries: {stats['daily_entries']}")
             return True
 
-        # /remember <content> - 手动记住内容
         elif cmd == "/remember":
             if not arg:
                 print("\n\033[31mUsage: /remember <content>\033[0m")
@@ -645,7 +754,6 @@ class AgentRunner:
             print(f"\n\033[32m{result}\033[0m")
             return True
 
-        # /distill [date] - 提炼 daily 到 @*.md
         elif cmd == "/distill":
             date = arg.strip() if arg else None
             if date and not date.startswith("202"):
@@ -653,95 +761,35 @@ class AgentRunner:
                 return True
             
             print(f"\n\033[33mDistilling daily memories...\033[0m")
+            result = self.memory_store.distill(date)
             
-            # 加载 daily 内容
-            entries = self.memory_store.load_daily(date)
-            if not entries:
-                print(f"\n\033[33mNo daily entries found for {'today' if date is None else date}\033[0m")
-                return True
-            
-            print(f"  Found {len(entries)} entries")
-            
-            # 构建提炼任务
-            distill_result = self.memory_store.distill_to_atomic(date)
-            prompt = distill_result.get("prompt", "")
-            
-            if not prompt:
-                print("\n\033[31mFailed to generate distill prompt\033[0m")
-                return True
-            
-            # 调用 LLM 提炼
-            from eiClaw.client import get_client
-            client = get_client()
-            
-            messages = [
-                {"role": "user", "content": prompt}
-            ]
-            
-            try:
-                response = client.chat.completions.create(
-                    model=get_config().model_id,
-                    messages=messages,
-                    temperature=0.3,
-                )
-                distilled = response.choices[0].message.content
-                
-                # 解析 LLM 输出并追加到 @*.md
-                files_updated = []
-                current_category = None
-                
-                for line in distilled.split("\n"):
-                    line = line.strip()
-                    if line.startswith("[") and line.endswith("]"):
-                        current_category = line[1:-1].lower()
-                    elif line.startswith("- ") and current_category:
-                        content = line[2:].strip()
-                        if content:
-                            result = self.memory_store.append_to_atomic(current_category, content)
-                            if "Appended" in result:
-                                files_updated.append(current_category)
-                
-                print(f"\n\033[32mDistilled to {len(set(files_updated))} files:\033[0m")
-                for f in set(files_updated):
+            if result["success"]:
+                print(f"\n\033[32mDistilled {result['entries']} entries to {len(result['files_updated'])} files:\033[0m")
+                for f in result['files_updated']:
                     print(f"  - {f}")
-                    
-                # 写入 summary 条目
-                self.memory_store.write_memory(
-                    content=f"Daily summary:\n{distilled}",
-                    category="summary",
-                    entry_type="summary",
-                )
-                print(f"\n\033[32mSummary saved to daily\033[0m")
-                
-            except Exception as exc:
-                print(f"\n\033[31mDistill failed: {exc}\033[0m")
+            else:
+                print(f"\n\033[33m{result['message']}\033[0m")
             return True
 
-        # /skills - 列出技能
         elif cmd == "/skills":
             print(f"\n\033[33mDiscovered Skills ({len(self.skills_manager.skills)}):\033[0m")
             for s in self.skills_manager.skills:
                 print(f"  - {s['name']}: {s['description']}")
             return True
 
-        # /bootstrap - 查看引导文件
         elif cmd == "/bootstrap":
             print(f"\n\033[33mBootstrap Files:\033[0m")
             for name, content in self.bootstrap_data.items():
                 print(f"  - {name}: {len(content)} chars")
             return True
 
-        # /reload - 重新加载
         elif cmd == "/reload":
-            self.bootstrap_data = self.bootstrap_loader.load_all(mode="full")
-            self.skills_manager.discover()
-            self.skills_block = self.skills_manager.format_prompt_block()
+            self._check_hot_reload()
             print("\n\033[32mIntelligence components reloaded!\033[0m")
             print(f"  - Bootstrap files: {len(self.bootstrap_data)}")
             print(f"  - Skills discovered: {len(self.skills_manager.skills)}")
             return True
         
-        # /profiles - 显示 API 配置状态
         elif cmd == "/profiles":
             profiles = self.profile_manager.list_profiles()
             print("\n\033[33mAPI Profiles:\033[0m")
@@ -751,7 +799,6 @@ class AgentRunner:
                     print(f"      failure_reason: {p['failure_reason']}")
             return True
         
-        # /simulate - 模拟故障
         elif cmd == "/simulate":
             if not arg:
                 print("\n\033[31mUsage: /simulate <reason>\033[0m")
@@ -761,7 +808,6 @@ class AgentRunner:
             print(f"\n\033[35m{result}\033[0m")
             return True
         
-        # /stats - 显示弹性统计
         elif cmd == "/stats":
             stats = self.resilience_runner.get_stats()
             print("\n\033[33mResilience Stats:\033[0m")
@@ -772,7 +818,6 @@ class AgentRunner:
             print(f"  Rotations: {stats['total_rotations']}")
             return True
         
-        # /heartbeat - 查看心跳状态
         elif cmd == "/heartbeat":
             status = self.heartbeat.status()
             print("\n\033[33mHeartbeat Status:\033[0m")
@@ -780,7 +825,6 @@ class AgentRunner:
                 print(f"  - {key}: {value}")
             return True
         
-        # /cron - 查看 Cron 任务
         elif cmd == "/cron":
             jobs = self.cron_svc.list_jobs()
             if not jobs:
@@ -791,7 +835,6 @@ class AgentRunner:
                     print(f"  - {job['name']}: enabled={job['enabled']}, every={job['every_seconds']}s, next_in={job['next_in']}s, errors={job['errors']}")
             return True
         
-        # /queue - 查看命令队列状态
         elif cmd == "/queue":
             print("\n\033[33mCommand Queue:\033[0m")
             for lane_name in [LANE_MAIN, LANE_HEARTBEAT, LANE_CRON]:
@@ -800,7 +843,6 @@ class AgentRunner:
                 print(f"  - {lane_name}: active={stats['active']}, queued={stats['queued']}, completed={stats['completed']}")
             return True
         
-        # /delivery - 查看投递状态
         elif cmd == "/delivery":
             if hasattr(self, 'delivery_runner'):
                 stats = self.delivery_runner.get_stats()
@@ -811,7 +853,6 @@ class AgentRunner:
                 print("\n\033[33mDelivery not initialized\033[0m")
             return True
         
-        # /session - 查看当前会话信息
         elif cmd == "/session":
             sid = self.session_store.current_session_id
             meta = self.session_store._index.get(sid, {})
@@ -822,14 +863,22 @@ class AgentRunner:
             print(f"  - Created: {meta.get('created_at', 'unknown')}")
             return True
         
-        # /clear - 清除当前会话
+        elif cmd == "/health":
+            """新增：健康状态检查"""
+            status = self.health_status()
+            print("\n\033[33mAgent Health Status:\033[0m")
+            print(f"  - Running: {status['running']}")
+            print(f"  - Uptime: {status['uptime']}s")
+            print(f"  - Heartbeat: {status['components']['heartbeat'].get('enabled', False)}")
+            print(f"  - Profiles: {status['components']['profiles'].get('available', 0)}/{status['components']['profiles'].get('total', 0)} available")
+            return True
+        
         elif cmd == "/clear":
             self.messages = []
             self.session_store.create_session("cleared")
             print("\n\033[32mSession cleared and reset\033[0m")
             return True
         
-        # /save - 手动保存会话
         elif cmd == "/save":
             if self.messages:
                 self.session_store.save_turn("assistant", "[manual save]")
@@ -838,12 +887,11 @@ class AgentRunner:
                 print("\n\033[33mNo messages to save\033[0m")
             return True
         
-        # /help - Show help
         elif cmd == "/help":
             print("\n\033[33mCommands:\033[0m")
             print("  /new [label]       Create a new session")
             print("  /list              List all sessions")
-            print("  /switch <id>       Switch to a session (prefix match)")
+            print("  /switch <id>       Switch to a session")
             print("  /session           Show current session info")
             print("  /clear             Clear current session")
             print("  /save              Manually save session")
@@ -865,8 +913,9 @@ class AgentRunner:
             print("  /bootstrap         Show bootstrap files")
             print("  /reload            Reload intelligence components")
             print("  /profiles          Show API profile status")
-            print("  /simulate <reason> Simulate API failure for testing")
+            print("  /simulate <reason> Simulate API failure")
             print("  /stats             Show resilience statistics")
+            print("  /health            Show agent health status")
             print("  /help              Show this help")
             return True
 

@@ -2,14 +2,14 @@
   "f8c36cfada18": {
     "label": "initial",
     "created_at": "2026-03-29T08:39:12.595559+00:00",
-    "last_active": "2026-03-29T14:42:57.335378+00:00",
-    "message_count": 22,
+    "last_active": "2026-03-30T06:19:19.944694+00:00",
+    "message_count": 24,
     "summary": "",
     "tags": [],
     "user_id": "default",
     "channel": "cli",
     "status": "active",
     "first_message": "/c",
-    "last_message": "搜索一下现在伊朗局势怎么样？"
+    "last_message": "明日天气怎么样"
   }
 }

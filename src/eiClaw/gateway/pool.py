@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """
 AgentPool - 多 Agent 配置与会话管理
 
@@ -6,17 +7,15 @@ AgentPool - 多 Agent 配置与会话管理
   - 每个 Agent 可有独立的名称、人格、模型选择
   - 会话管理：按会话键隔离对话历史
   - 支持动态创建和更新 Agent
-
-核心概念:
-  - AgentConfig: 单个 Agent 的配置数据类
-  - AgentPool: 管理所有 Agent 及其会话的容器
-  - Session: 对话历史，按 session_key 隔离
+  - 会话历史上限控制，防止内存泄漏
+  - 线程安全，支持多协程并发访问
 """
 
 import os
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List, Dict
 
 from .binding import normalize_agent_id, build_session_key
 
@@ -27,6 +26,11 @@ from .binding import normalize_agent_id, build_session_key
 
 # Agent 配置存储目录
 DEFAULT_AGENTS_DIR = ".agents"
+
+# 会话历史上限
+MAX_HISTORY = 100  # 最多保留 100 条消息
+COMPRESS_THRESHOLD = 150  # 触发压缩的阈值
+
 
 # =============================================================================
 # AgentConfig - Agent 配置
@@ -44,15 +48,16 @@ class AgentConfig:
         model: 使用的模型 ID (空则使用默认)
         dm_scope: 消息隔离粒度
     """
-    id: str
-    name: str
+    id: str = ""
+    name: str = ""
     personality: str = ""
     model: str = ""
     dm_scope: str = "per-peer"  # "main" | "per-peer" | "per-channel-peer" | "per-account-channel-peer"
 
     def __post_init__(self) -> None:
         """初始化后自动规范化 ID"""
-        self.id = normalize_agent_id(self.id)
+        if self.id:
+            self.id = normalize_agent_id(self.id)
 
     @property
     def effective_model(self) -> str:
@@ -87,8 +92,9 @@ class AgentPool:
     功能:
       - 注册新的 Agent
       - 获取 Agent 配置
-      - 管理会话历史
+      - 管理会话历史（带上限控制）
       - 动态创建或更新 Agent
+      - 线程安全，支持多协程并发访问
     
     使用示例:
         pool = AgentPool()
@@ -116,9 +122,10 @@ class AgentPool:
         Args:
             agents_base: Agent 配置存储目录 (可选)
         """
-        self._agents: dict[str, AgentConfig] = {}
+        self._agents: Dict[str, AgentConfig] = {}
         self._agents_base = agents_base or Path(DEFAULT_AGENTS_DIR)
-        self._sessions: dict[str, list[dict]] = {}
+        self._sessions: Dict[str, List[dict]] = {}
+        self._lock = threading.RLock()  # 递归锁，支持嵌套调用
 
     def register(self, config: AgentConfig) -> None:
         """
@@ -129,9 +136,10 @@ class AgentPool:
         Args:
             config: Agent 配置
         """
-        aid = normalize_agent_id(config.id)
-        config.id = aid
-        self._agents[aid] = config
+        with self._lock:
+            aid = normalize_agent_id(config.id)
+            config.id = aid
+            self._agents[aid] = config
 
     def get_agent(self, agent_id: str) -> Optional[AgentConfig]:
         """
@@ -143,22 +151,25 @@ class AgentPool:
         Returns:
             Agent 配置，不存在则返回 None
         """
-        return self._agents.get(normalize_agent_id(agent_id))
+        with self._lock:
+            return self._agents.get(normalize_agent_id(agent_id))
 
-    def list_agents(self) -> list[AgentConfig]:
+    def list_agents(self) -> List[AgentConfig]:
         """
         列出所有已注册的 Agent
         
         Returns:
             Agent 配置列表
         """
-        return list(self._agents.values())
+        with self._lock:
+            return list(self._agents.values())
 
-    def get_session(self, session_key: str) -> list[dict]:
+    def get_session(self, session_key: str) -> List[dict]:
         """
-        获取或创建会话
+        获取或创建会话（带历史上限控制）
         
         会话键决定对话历史的隔离范围。
+        当会话超过 COMPRESS_THRESHOLD 条消息时，自动压缩保留最近消息。
         
         Args:
             session_key: 会话键 (由 build_session_key 生成)
@@ -166,11 +177,41 @@ class AgentPool:
         Returns:
             消息列表，可直接 append 新消息
         """
-        if session_key not in self._sessions:
-            self._sessions[session_key] = []
-        return self._sessions[session_key]
+        with self._lock:
+            if session_key not in self._sessions:
+                self._sessions[session_key] = []
+            session = self._sessions[session_key]
+            
+            # 超过压缩阈值时触发清理
+            if len(session) > COMPRESS_THRESHOLD:
+                self._compress_session(session_key)
+            
+            return session
+    
+    def _compress_session(self, session_key: str) -> None:
+        """
+        压缩会话历史，保留 system prompt + 最近消息
+        
+        Args:
+            session_key: 会话键
+        """
+        session = self._sessions[session_key]
+        if len(session) <= MAX_HISTORY:
+            return
+        
+        # 找出 system prompt 的位置
+        system_idx = 0
+        for i, msg in enumerate(session):
+            if msg.get("role") == "system":
+                system_idx = i
+                break
+        
+        # 保留 system + 最近消息
+        keep = session[:system_idx + 1] + session[-(MAX_HISTORY - system_idx - 1):]
+        self._sessions[session_key] = keep
+        print(f"[AgentPool] Session {session_key[:30]}... compressed: {len(session)} -> {len(keep)}")
 
-    def list_sessions(self, agent_id: str = "") -> dict[str, int]:
+    def list_sessions(self, agent_id: str = "") -> Dict[str, int]:
         """
         列出所有会话
         
@@ -182,11 +223,12 @@ class AgentPool:
         Returns:
             字典 {session_key: message_count}
         """
-        aid = normalize_agent_id(agent_id) if agent_id else ""
-        return {
-            k: len(v) for k, v in self._sessions.items()
-            if not aid or k.startswith(f"agent:{aid}:")
-        }
+        with self._lock:
+            aid = normalize_agent_id(agent_id) if agent_id else ""
+            return {
+                k: len(v) for k, v in self._sessions.items()
+                if not aid or k.startswith(f"agent:{aid}:")
+            }
 
     def clear_session(self, session_key: str) -> None:
         """
@@ -195,8 +237,21 @@ class AgentPool:
         Args:
             session_key: 要清除的会话键
         """
-        if session_key in self._sessions:
-            del self._sessions[session_key]
+        with self._lock:
+            if session_key in self._sessions:
+                del self._sessions[session_key]
+
+    def clear_all_sessions(self) -> int:
+        """
+        清除所有会话
+        
+        Returns:
+            清除的会话数量
+        """
+        with self._lock:
+            count = len(self._sessions)
+            self._sessions.clear()
+            return count
 
     def get_or_create_agent(
         self,
@@ -221,29 +276,46 @@ class AgentPool:
         Returns:
             Agent 配置
         """
-        aid = normalize_agent_id(agent_id)
-        
-        if aid in self._agents:
-            # 更新现有 Agent
-            existing = self._agents[aid]
-            if name:
-                existing.name = name
-            if personality:
-                existing.personality = personality
-            if model:
-                existing.model = model
-            if dm_scope:
-                existing.dm_scope = dm_scope
-            return existing
-        
-        # 创建新 Agent
-        config = AgentConfig(
-            id=aid,
-            name=name or aid.title(),  # 默认使用 ID 的标题形式
-            personality=personality,
-            model=model,
-            dm_scope=dm_scope,
-        )
-        self.register(config)
-        return config
+        with self._lock:
+            aid = normalize_agent_id(agent_id)
+            
+            if aid in self._agents:
+                # 更新现有 Agent
+                existing = self._agents[aid]
+                if name:
+                    existing.name = name
+                if personality:
+                    existing.personality = personality
+                if model:
+                    existing.model = model
+                if dm_scope:
+                    existing.dm_scope = dm_scope
+                return existing
+            
+            # 创建新 Agent
+            config = AgentConfig(
+                id=aid,
+                name=name or aid.title(),  # 默认使用 ID 的标题形式
+                personality=personality,
+                model=model,
+                dm_scope=dm_scope,
+            )
+            self._agents[aid] = config
+            return config
 
+    def get_stats(self) -> Dict:
+        """
+        获取统计信息
+        
+        Returns:
+            包含会话数量、消息总数等统计信息
+        """
+        with self._lock:
+            total_messages = sum(len(v) for v in self._sessions.values())
+            return {
+                "agent_count": len(self._agents),
+                "session_count": len(self._sessions),
+                "total_messages": total_messages,
+                "max_history": MAX_HISTORY,
+                "compress_threshold": COMPRESS_THRESHOLD,
+            }

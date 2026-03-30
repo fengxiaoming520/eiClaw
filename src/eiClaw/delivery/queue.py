@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """
 DeliveryQueue - 磁盘持久化的可靠投递队列。
 
@@ -7,6 +8,8 @@ DeliveryQueue - 磁盘持久化的可靠投递队列。
 - 指数退避：重试间隔递增 [5s, 25s, 2min, 10min]
 - 最大重试：5 次后移入 failed 目录
 - 启动恢复：扫描磁盘恢复未完成的任务
+- 内存缓存：减少频繁磁盘 I/O
+- 缓存失效：写入操作自动使缓存失效
 
 目录结构：
     workspace/delivery-queue/
@@ -105,6 +108,10 @@ class DeliveryQueue:
     使用预写日志模式：先将条目写入磁盘，然后才尝试投递。
     这样即使进程崩溃，也能恢复未完成的投递。
     
+    特性：
+    - 内存缓存：减少频繁磁盘 I/O
+    - 自动失效：写入操作自动使缓存失效
+    
     Example:
         queue = DeliveryQueue(Path("workspace/delivery-queue"))
         
@@ -125,12 +132,14 @@ class DeliveryQueue:
         self,
         queue_dir: Optional[Union[Path, str]] = None,
         failed_dir: str = "failed",
+        cache_ttl: float = 1.0,
     ):
         """初始化投递队列。
         
         Args:
             queue_dir: 队列目录路径，默认为 workspace/delivery-queue
             failed_dir: 失败目录名称，追加到 queue_dir
+            cache_ttl: 缓存有效期（秒），默认 1 秒，设为 0 禁用缓存
         """
         if queue_dir is None:
             # 默认使用当前目录的 workspace/delivery-queue
@@ -138,6 +147,7 @@ class DeliveryQueue:
         
         self.queue_dir = Path(queue_dir)
         self.failed_dir = self.queue_dir / failed_dir
+        self.cache_ttl = cache_ttl
         
         # 创建目录
         self.queue_dir.mkdir(parents=True, exist_ok=True)
@@ -145,6 +155,23 @@ class DeliveryQueue:
         
         # 线程锁
         self._lock = threading.Lock()
+        
+        # 缓存
+        self._pending_cache: Optional[List[QueuedDelivery]] = None
+        self._failed_cache: Optional[List[QueuedDelivery]] = None
+        self._pending_cache_time: float = 0
+        self._failed_cache_time: float = 0
+
+    def _is_cache_valid(self, cache_time: float) -> bool:
+        """检查缓存是否有效。"""
+        if self.cache_ttl <= 0:
+            return False
+        return time.time() - cache_time < self.cache_ttl
+
+    def _invalidate_cache(self) -> None:
+        """使所有缓存失效。"""
+        self._pending_cache = None
+        self._failed_cache = None
 
     def enqueue(
         self,
@@ -172,6 +199,7 @@ class DeliveryQueue:
             next_retry_at=0.0,  # 立即可投递
         )
         self._write_entry(entry)
+        self._invalidate_cache()  # 使缓存失效
         return delivery_id
 
     def _write_entry(self, entry: QueuedDelivery) -> None:
@@ -217,6 +245,8 @@ class DeliveryQueue:
             file_path.unlink()
         except FileNotFoundError:
             pass  # 已经不存在了
+        
+        self._invalidate_cache()  # 使缓存失效
 
     def fail(self, delivery_id: str, error: str) -> None:
         """标记投递失败，递增重试计数并计算下次重试时间。
@@ -244,6 +274,7 @@ class DeliveryQueue:
         entry.next_retry_at = time.time() + backoff_ms / 1000.0
         
         self._write_entry(entry)
+        self._invalidate_cache()  # 使缓存失效
 
     def move_to_failed(self, delivery_id: str) -> None:
         """将条目移入 failed 目录。
@@ -257,13 +288,33 @@ class DeliveryQueue:
             os.replace(str(src), str(dst))
         except FileNotFoundError:
             pass  # 文件已经不存在
-
-    def load_pending(self) -> List[QueuedDelivery]:
-        """扫描队列目录，加载所有待投递的条目。
         
+        self._invalidate_cache()  # 使缓存失效
+
+    def load_pending(self, use_cache: bool = True) -> List[QueuedDelivery]:
+        """扫描队列目录，加载所有待投递的条目（带缓存）。
+        
+        Args:
+            use_cache: 是否使用缓存，默认 True
+            
         Returns:
             按入队时间排序的投递条目列表
         """
+        # 检查缓存
+        if use_cache and self._is_cache_valid(self._pending_cache_time):
+            return self._pending_cache
+        
+        entries = self._scan_pending()
+        
+        # 更新缓存
+        if use_cache:
+            self._pending_cache = entries
+            self._pending_cache_time = time.time()
+        
+        return entries
+
+    def _scan_pending(self) -> List[QueuedDelivery]:
+        """扫描队列目录（内部方法）。"""
         entries: List[QueuedDelivery] = []
         
         if not self.queue_dir.exists():
@@ -283,12 +334,30 @@ class DeliveryQueue:
         entries.sort(key=lambda e: e.enqueued_at)
         return entries
 
-    def load_failed(self) -> List[QueuedDelivery]:
-        """加载所有永久失败的投递条目。
+    def load_failed(self, use_cache: bool = True) -> List[QueuedDelivery]:
+        """加载所有永久失败的投递条目（带缓存）。
         
+        Args:
+            use_cache: 是否使用缓存，默认 True
+            
         Returns:
             按入队时间排序的失败条目列表
         """
+        # 检查缓存
+        if use_cache and self._is_cache_valid(self._failed_cache_time):
+            return self._failed_cache
+        
+        entries = self._scan_failed()
+        
+        # 更新缓存
+        if use_cache:
+            self._failed_cache = entries
+            self._failed_cache_time = time.time()
+        
+        return entries
+
+    def _scan_failed(self) -> List[QueuedDelivery]:
+        """扫描失败目录（内部方法）。"""
         entries: List[QueuedDelivery] = []
         
         if not self.failed_dir.exists():
@@ -336,6 +405,7 @@ class DeliveryQueue:
             except (json.JSONDecodeError, KeyError, OSError):
                 continue
         
+        self._invalidate_cache()  # 使缓存失效
         return count
 
     def get_stats(self) -> Dict[str, Any]:
@@ -347,4 +417,10 @@ class DeliveryQueue:
             "failed": len(failed),
             "queue_dir": str(self.queue_dir),
             "failed_dir": str(self.failed_dir),
+            "cache_ttl": self.cache_ttl,
+            "cache_enabled": self.cache_ttl > 0,
         }
+
+    def clear_cache(self) -> None:
+        """手动清除所有缓存。"""
+        self._invalidate_cache()

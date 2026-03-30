@@ -13,6 +13,8 @@ CommandQueue - 中央调度器，管理多个命名的 LaneQueue。
 - cron 通道：处理定时任务
 """
 
+from __future__ import annotations
+
 import threading
 import time
 from typing import Any, Callable
