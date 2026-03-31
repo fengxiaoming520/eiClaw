@@ -248,6 +248,8 @@ class ResilienceRunner:
             
             # 获取 assistant 消息
             assistant_msg = response.choices[0].message
+            finish_reason = response.choices[0].finish_reason
+            
             current_messages.append({
                 "role": "assistant",
                 "content": assistant_msg.content,
@@ -255,8 +257,6 @@ class ResilienceRunner:
             })
             
             # 检查 stop_reason
-            finish_reason = response.choices[0].finish_reason
-            
             if finish_reason == "stop":
                 return response, current_messages
             

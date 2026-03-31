@@ -378,13 +378,22 @@ class AgentRunner:
         memory_context = self._auto_recall(user_input)
         
         # 构建系统提示（渐进式披露：传入用户查询）
-        system_prompt = self.build_system_prompt(memory_context, skill_query=user_input)
+        skills_block = self.skills_manager.format_skills_for_context(user_input)
+        system_prompt = build_system_prompt(
+            mode="full",
+            bootstrap=self.bootstrap_data,
+            skills_block=skills_block,
+            memory_context=memory_context,
+            workspace_dir=self.workspace_dir,
+        )
 
         if not any(m.get("role") == "system" for m in self.messages):
             self.messages.insert(0, {"role": "system", "content": system_prompt})
 
         self.messages.append({"role": "user", "content": user_input})
-        self.session_store.save_turn("user", user_input)
+        
+        # 异步保存用户消息，不阻塞主流程
+        self._async_save_turn("user", user_input)
 
         def tool_handler(name: str, args: dict) -> str:
             return self.tool_registry.process_tool_call(name, args)
@@ -396,9 +405,7 @@ class AgentRunner:
                 tools=self.tool_registry.get_schemas(),
                 tool_handler=tool_handler,
             )
-            
         except Exception as exc:
-            print(f"AgentRunner run_turn() ERROR: {exc}")
             while self.messages and self.messages[-1]["role"] != "user":
                 self.messages.pop()
             if self.messages:
@@ -406,9 +413,11 @@ class AgentRunner:
             return f"[API Error: {exc}]"
 
         finish_reason = response.choices[0].finish_reason
+        
         if finish_reason == "stop":
             result = response.choices[0].message.content
-            self.session_store.save_turn("assistant", result)
+            # 异步保存助手回复，不阻塞主流程
+            self._async_save_turn("assistant", result)
             self._auto_memorize(user_input, result)
             return result
         else:
@@ -427,6 +436,16 @@ class AgentRunner:
             )
         except Exception:
             pass
+    
+    def _async_save_turn(self, role: str, content: Any) -> None:
+        """异步保存会话，不阻塞主流程。"""
+        def _do_save():
+            try:
+                self.session_store.save_turn(role, content)
+            except Exception as e:
+                print(f"[Session] Async save failed for {role}: {e}")
+        
+        threading.Thread(target=_do_save, daemon=True).start()
 
     def start(self) -> None:
         """Start the agent runner."""
@@ -569,11 +588,12 @@ class AgentRunner:
             if feishu:
                 feishu_msg = feishu.receive()
                 if feishu_msg:
-                    print(f"\n\033[36m[Feishu] {feishu_msg.text}\033[0m")
-                    result = self.run_turn(feishu_msg.text)
-                    if result:
-                        feishu.send(feishu_msg.peer_id, result)
-                        print(f"\n\033[36m[Feishu] Sent: {result[:50]}...\033[0m")
+                    try:
+                        result = self.run_turn(feishu_msg.text)
+                        if result:
+                            feishu.send(feishu_msg.peer_id, result)
+                    except Exception as e:
+                        print(f"[Feishu] Error: {e}")
             
             # 检查 CLI 消息
             msg = cli.receive()
