@@ -1,5 +1,8 @@
-# BOOTSTRAP.md — 系统启动配置
+# BOOTSTRAP.md — eiClaw 系统启动配置
 
+> **项目**: eiClaw (消息推送系统)  
+> **技术栈**: Python  
+> **最后更新**: 2026-04-01  
 > **警告**: 本文件影响 Agent 核心行为，修改前请备份
 
 ---
@@ -9,18 +12,18 @@
 ### 1.1 Token 预算管理
 ```yaml
 token_budget:
-  total_limit: 128000          # 总上下文窗口
-  reserved_for_output: 4000    # 保留给输出
-  reserved_for_tools: 2000       # 保留给工具调用
-  effective_input: 122000        # 实际可用输入
+  total_limit: 8192              # DeepSeek 标准上下文
+  reserved_for_output: 2048      # 保留给输出
+  reserved_for_tools: 1024       # 保留给工具调用
+  effective_input: 5120          # 实际可用输入
   
   # 文件加载限制
-  max_file_tokens: 8000          # 单个文件最大 token
-  max_total_files: 10            # 最大同时加载文件数
+  max_file_tokens: 4096          # 单个文件最大 token
+  max_total_files: 5              # 最大同时加载文件数
   
   # 动态调整
-  compression_threshold: 0.7     # 超过 70% 触发压缩
-  summary_trigger: 0.8           # 超过 80% 触发总结
+  compression_threshold: 0.7      # 超过 70% 触发压缩
+  summary_trigger: 0.8            # 超过 80% 触发总结
 ```
 
 ### 1.2 计算资源
@@ -50,6 +53,14 @@ core_files:
   - path: AGENTS.md
     priority: high
     inject_position: after_soul
+    
+  - path: USER.md
+    priority: high
+    inject_position: after_agents
+    
+  - path: TOOLS.md
+    priority: medium
+    inject_position: after_user
 ```
 
 ### 2.2 记忆文件（按需加载）
@@ -184,13 +195,14 @@ network:
 ### 4.3 执行隔离
 ```yaml
 execution:
-  shell_access: false            # 默认禁止 shell
+  shell_access: false          # 默认禁止 shell
   allowed_binaries:              # 允许执行的程序
+    - python
     - python3
-    - node
+    - pip
     - git
     
-  blocked_patterns:              # 禁止的命令模式
+  blocked_patterns:             # 禁止的命令模式
     - "rm -rf /"
     - "curl .* | sh"
     - "eval\\("
@@ -341,7 +353,8 @@ hot_reload:
   watch_files:
     - SOUL.md
     - AGENTS.md
-    - memory/MEMORY.md
+    - USER.md
+    - workspace/memory/MEMORY.md
     
   debounce_ms: 500              # 防抖延迟
   graceful_reload: true         # 优雅重载，保持会话状态
@@ -350,6 +363,7 @@ hot_reload:
     - "*.tmp"
     - "*.swp"
     - ".git/*"
+    - "__pycache__/*"
 ```
 
 ---
