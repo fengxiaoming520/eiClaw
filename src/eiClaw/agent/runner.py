@@ -576,6 +576,10 @@ class AgentRunner:
         cli = self.channel_manager.get("cli")
         feishu = self.channel_manager.get("feishu_ws")
         
+        # 获取 Cron 消息队列
+        from eiClaw.cron.message_queue import get_cron_queue
+        cron_queue = get_cron_queue()
+        
         print("=" * 60)
         print("  eiClaw Agent")
         print("  Commands: /new, /list, /switch, /context, /channels, /gateway, /agents, /bindings, /memory, /skills, /bootstrap, /reload, /health, /help")
@@ -584,6 +588,21 @@ class AgentRunner:
         print()
 
         while True:
+            # ===== 检查 Cron 消息队列 =====
+            cron_msg = cron_queue.dequeue()
+            if cron_msg:
+                print(f"\n[Cron] Processing: {cron_msg.job_name}")
+                print(f"[Cron] Task: {cron_msg.text[:100]}...")
+                
+                # 使用 Agent 处理消息
+                result = self.run_turn(cron_msg.text)
+                
+                # 输出结果到 CLI
+                if result:
+                    print(f"\n[Cron] Result:\n{result}\n")
+                continue
+            # ================================
+            
             # 检查飞书消息
             if feishu:
                 feishu_msg = feishu.receive()

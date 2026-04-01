@@ -96,7 +96,9 @@ def register_builtin_tools(registry: Optional[ToolRegistry] = None) -> None:
         registry = get_registry()
     from .file_tools import register_file_tools
     from .memory_tools import register_memory_tools
+    from .web_fetch import register_web_fetch_tools
     register_file_tools(registry)
     register_memory_tools(registry)
+    register_web_fetch_tools(registry)
 
 

@@ -413,13 +413,53 @@ class CronService:
         """Execute handler type task
         
         Currently supported:
-        - memory_distill: Daily memory distillation (calls MemoryStore.distill())
+        - memory_distill: Daily memory distillation
+        - message: 消息队列模式（加入队列，由 Agent 处理）
+        - shell: 执行 shell 命令
         """
         if handler == "memory_distill":
             from eiClaw.memory.store import get_memory_store
             date = payload.get("date")
             result = get_memory_store().distill(date)
             return result["message"]
+        
+        elif handler == "message":
+            # 新增：消息队列模式
+            from eiClaw.cron.message_queue import get_cron_queue
+            
+            message = payload.get("message", "")
+            if not message:
+                return "[error: message is required in payload]"
+            
+            # 获取 job 信息
+            job_id = payload.get("job_id", "")
+            job_name = payload.get("job_name", "")
+            
+            # 加入队列
+            cron_queue = get_cron_queue()
+            msg_id = cron_queue.enqueue(job_id, job_name, message)
+            
+            return f"[message queued: {msg_id}]"
+        
+        elif handler == "shell":
+            # 新增：shell 命令模式
+            import subprocess
+            command = payload.get("command", "")
+            if not command:
+                return "[error: command is required in payload]"
+            
+            try:
+                result = subprocess.run(
+                    command,
+                    shell=True,
+                    capture_output=True,
+                    encoding='utf-8',
+                    timeout=payload.get("timeout", 60),
+                )
+                output = result.stdout or result.stderr or "[no output]"
+                return output[:5000]  # 截断
+            except Exception as exc:
+                return f"[error: {exc}]"
         
         return f"[unknown handler: {handler}]"
     
